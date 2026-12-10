@@ -21,4 +21,6 @@ dependencies {
     testImplementation(project(":src:SimpleTunnelSSH.Core"))
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.github.mwiede:jsch:0.2.22")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 }

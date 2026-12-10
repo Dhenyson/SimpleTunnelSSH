@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/connectionEditorScrollView"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:fillViewport="true">
@@ -74,27 +75,180 @@
                 android:hint="@string/field_user" />
         </com.google.android.material.textfield.TextInputLayout>
 
-        <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+        <LinearLayout
+            android:id="@+id/authenticationSection"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            app:boxBackgroundColor="@color/app_surface_alt">
+            android:orientation="vertical">
 
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/connectionIdentityEditText"
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:text="@string/field_authentication"
+                android:textColor="@color/app_foreground"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/authenticationRadioGroup"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="@string/field_identity_file" />
-        </com.google.android.material.textfield.TextInputLayout>
+                android:layout_marginTop="6dp"
+                android:orientation="vertical">
 
-        <Button
-            android:id="@+id/connectionBrowseButton"
-            style="@style/Widget.SimpleTunnelSSH.Button.Outlined"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="@string/button_browse" />
+                <RadioButton
+                    android:id="@+id/authPasswordRadioButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/auth_option_password"
+                    android:textColor="@color/app_foreground" />
+
+                <RadioButton
+                    android:id="@+id/authManagedKeyRadioButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/auth_option_managed_key"
+                    android:textColor="@color/app_foreground" />
+
+                <RadioButton
+                    android:id="@+id/authCustomKeyRadioButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/auth_option_custom_key"
+                    android:textColor="@color/app_foreground" />
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/managedKeyPanel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/managedKeyGenerateHintTextView"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/managed_key_generate_hint"
+                    android:textColor="@color/app_muted_foreground" />
+
+                <Button
+                    android:id="@+id/managedKeyGenerateButton"
+                    style="@style/Widget.SimpleTunnelSSH.Button.Primary"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/managed_key_generate" />
+
+                <LinearLayout
+                    android:id="@+id/managedKeyDetailsPanel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/managed_key_public_key_label"
+                        android:textColor="@color/app_muted_foreground"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/managedKeyPublicKeyTextView"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:background="@color/app_surface_alt"
+                        android:fontFamily="monospace"
+                        android:padding="10dp"
+                        android:textColor="@color/app_foreground"
+                        android:textIsSelectable="true"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/managedKeyFingerprintTextView"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:fontFamily="monospace"
+                        android:textColor="@color/app_muted_foreground"
+                        android:textIsSelectable="true"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/managedKeyCopyPublicKeyButton"
+                        style="@style/Widget.SimpleTunnelSSH.Button.Outlined"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:text="@string/managed_key_copy_public_key" />
+
+                    <Button
+                        android:id="@+id/managedKeyCopySetupCommandButton"
+                        style="@style/Widget.SimpleTunnelSSH.Button.Outlined"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/managed_key_copy_setup_command" />
+
+                    <Button
+                        android:id="@+id/managedKeyRegenerateButton"
+                        style="@style/Widget.SimpleTunnelSSH.Button.Text"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/managed_key_regenerate" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/managed_key_helper"
+                        android:textColor="@color/app_muted_foreground" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/managedKeyErrorTextView"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/validation_generate_key_first"
+                    android:textColor="@color/connection_attention"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/customKeyPanel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/connectionIdentityLayout"
+                    style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    app:boxBackgroundColor="@color/app_surface_alt">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/connectionIdentityEditText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="@string/field_identity_file" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <Button
+                    android:id="@+id/connectionBrowseButton"
+                    style="@style/Widget.SimpleTunnelSSH.Button.Outlined"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/button_browse" />
+            </LinearLayout>
+        </LinearLayout>
 
         <TextView
             android:layout_width="wrap_content"

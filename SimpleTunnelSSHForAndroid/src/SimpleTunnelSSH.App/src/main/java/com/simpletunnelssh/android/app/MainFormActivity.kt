@@ -9,6 +9,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.widget.Button
+import android.widget.PopupMenu
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -23,6 +24,7 @@ import com.simpletunnelssh.android.core.models.AppConfiguration
 import com.simpletunnelssh.android.core.models.SshConnectionProfile
 import com.simpletunnelssh.android.core.models.TunnelRuntimeSnapshot
 import com.simpletunnelssh.android.core.services.JsonConfigurationStore
+import com.simpletunnelssh.android.core.services.TunnelRuntimeManager
 import java.io.File
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -46,7 +48,7 @@ class MainFormActivity : AppCompatActivity() {
     private lateinit var connectionAdapter: ConnectionListAdapter
 
     private var latestConfiguration: AppConfiguration = AppConfiguration()
-    private var latestRuntimeSnapshot: TunnelRuntimeSnapshot = TunnelRuntimeSnapshot.idle()
+    private var latestRuntimeSnapshots: Map<UUID, TunnelRuntimeSnapshot> = emptyMap()
     private var selectedConnectionId: UUID? = null
     private var pendingIdentityPathCallback: ((String) -> Unit)? = null
     private var hasShownCrashReport = false
@@ -112,6 +114,7 @@ class MainFormActivity : AppCompatActivity() {
 
         connectionAdapter = ConnectionListAdapter(
             onConnectionSelected = { connection -> selectConnection(connection.id) },
+            onConnectionLongPressed = { connection, anchor -> showConnectionMenu(connection, anchor) },
         )
 
         connectionRecyclerView.layoutManager = LinearLayoutManager(this)
@@ -140,8 +143,12 @@ class MainFormActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    applicationContextRef.runtimeSnapshot.collect { snapshot ->
-                        latestRuntimeSnapshot = snapshot.deepClone()
+                    applicationContextRef.runtimeSnapshots.collect { snapshots ->
+                        val hadSessions = latestRuntimeSnapshots.isNotEmpty()
+                        latestRuntimeSnapshots = snapshots.mapValues { it.value.deepClone() }
+                        if (hadSessions != latestRuntimeSnapshots.isNotEmpty()) {
+                            invalidateOptionsMenu()
+                        }
                         renderSafely()
                     }
                 }
@@ -154,8 +161,18 @@ class MainFormActivity : AppCompatActivity() {
         return true
     }
 
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        val hasSessions = latestRuntimeSnapshots.isNotEmpty()
+        menu.findItem(R.id.menuDisconnectAll)?.let { item ->
+            item.isVisible = hasSessions
+            item.isEnabled = hasSessions
+        }
+        return super.onPrepareOptionsMenu(menu)
+    }
+
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
+            R.id.menuDisconnectAll -> lifecycleScope.launch { applicationContextRef.deactivateAllConnections() }
             R.id.menuImport -> importConfigurationLauncher.launch(arrayOf("application/json", "text/*"))
             R.id.menuExport -> exportConfigurationLauncher.launch("simple-tunnel-ssh-config.json")
             R.id.menuLogs -> openLogs()
@@ -175,11 +192,18 @@ class MainFormActivity : AppCompatActivity() {
     private fun render() {
         val selectedConnection = currentSelectedConnection()
 
-        statusMessageTextView.text = latestRuntimeSnapshot.statusText
+        val selectedStatus = selectedConnectionId?.let { latestRuntimeSnapshots[it]?.statusText }
+            ?: TunnelRuntimeSnapshot.idle().statusText
+        val runningCount = latestRuntimeSnapshots.values.count { TunnelRuntimeManager.isRunning(it) }
+        statusMessageTextView.text = if (runningCount > 0) {
+            getString(R.string.status_with_summary, selectedStatus, runningCount, latestConfiguration.connections.size)
+        } else {
+            selectedStatus
+        }
         configPathTextView.text = applicationContextRef.configurationFilePath()
 
         val connections = latestConfiguration.connections.sortedBy { it.name.lowercase() }
-        connectionAdapter.submit(connections, selectedConnectionId, latestRuntimeSnapshot)
+        connectionAdapter.submit(connections, selectedConnectionId, latestRuntimeSnapshots)
 
         connectionEmptyTextView.visibility = if (connections.isEmpty()) View.VISIBLE else View.GONE
 
@@ -187,9 +211,48 @@ class MainFormActivity : AppCompatActivity() {
         deleteConnectionButton.isEnabled = selectedConnection != null
         connectButton.isEnabled = selectedConnection != null
 
-        val connectionIsManaged = latestRuntimeSnapshot.connectionId == selectedConnectionId &&
-            (latestRuntimeSnapshot.isConnecting || latestRuntimeSnapshot.isActive || latestRuntimeSnapshot.isAwaitingAuthentication || latestRuntimeSnapshot.isFaulted)
+        val connectionIsManaged = selectedConnection != null && isConnectionManaged(selectedConnection.id)
         connectButton.text = if (connectionIsManaged) getString(R.string.button_disconnect) else getString(R.string.button_connect)
+    }
+
+    /** Running (connecting, connected, awaiting authentication) or faulted. */
+    private fun isConnectionManaged(connectionId: UUID): Boolean = latestRuntimeSnapshots.containsKey(connectionId)
+
+    private fun showConnectionMenu(connection: SshConnectionProfile, anchor: View) {
+        selectConnection(connection.id)
+
+        val isManaged = isConnectionManaged(connection.id)
+        val publicKey = if (applicationContextRef.hasExistingManagedKey(connection)) {
+            applicationContextRef.managedKeyStore.readPublicKey(connection.id)
+        } else {
+            null
+        }
+        val popupMenu = PopupMenu(this, anchor)
+        val connectItemId = 1
+        val editItemId = 2
+        val copyPublicKeyItemId = 3
+        val copySetupCommandItemId = 4
+        val deleteItemId = 5
+
+        popupMenu.menu.add(0, connectItemId, 0, if (isManaged) R.string.button_disconnect else R.string.button_connect)
+        popupMenu.menu.add(0, editItemId, 1, R.string.button_edit)
+        if (publicKey != null) {
+            popupMenu.menu.add(0, copyPublicKeyItemId, 2, R.string.managed_key_copy_public_key)
+            popupMenu.menu.add(0, copySetupCommandItemId, 3, R.string.managed_key_copy_setup_command)
+        }
+        popupMenu.menu.add(0, deleteItemId, 4, R.string.button_delete)
+        popupMenu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                connectItemId -> handleConnectAction(connection)
+                editItemId -> openEditConnection(connection)
+                copyPublicKeyItemId -> publicKey?.let { ManagedKeyActions.copyPublicKey(this, it) }
+                copySetupCommandItemId -> publicKey?.let { ManagedKeyActions.copySetupCommand(this, it) }
+                deleteItemId -> deleteConnection(connection)
+                else -> return@setOnMenuItemClickListener false
+            }
+            true
+        }
+        popupMenu.show()
     }
 
     private fun selectConnection(connectionId: UUID) {
@@ -205,21 +268,18 @@ class MainFormActivity : AppCompatActivity() {
             showMessage(getString(R.string.dialog_select_connection_title), getString(R.string.dialog_select_connection_message))
             return
         }
-        val currentSnapshot = latestRuntimeSnapshot
-        val isManagedConnection = currentSnapshot.connectionId == connection.id &&
-            (currentSnapshot.isConnecting || currentSnapshot.isActive || currentSnapshot.isAwaitingAuthentication || currentSnapshot.isFaulted)
+
+        handleConnectAction(connection)
+    }
+
+    private fun handleConnectAction(connection: SshConnectionProfile) {
+        val isManagedConnection = isConnectionManaged(connection.id)
 
         lifecycleScope.launch {
             if (isManagedConnection) {
-                applicationContextRef.deactivateConnection()
+                applicationContextRef.deactivateConnection(connection.id)
             } else {
-                val feedback = applicationContextRef.activateConnection(connection.id, emptyList()) {
-                    confirm(
-                        getString(R.string.dialog_switch_connection_title),
-                        getString(R.string.dialog_switch_connection_message),
-                    )
-                }
-                showOperation(feedback)
+                showOperation(applicationContextRef.activateConnection(connection.id, emptyList()))
             }
         }
     }
@@ -228,6 +288,7 @@ class MainFormActivity : AppCompatActivity() {
         ConnectionEditorForm.show(
             activity = this,
             connection = null,
+            managedKeyStore = applicationContextRef.managedKeyStore,
             requestIdentityFile = { callback -> requestIdentityFile(callback) },
         ) { connection ->
             lifecycleScope.launch {
@@ -242,9 +303,14 @@ class MainFormActivity : AppCompatActivity() {
             return
         }
 
+        openEditConnection(connection)
+    }
+
+    private fun openEditConnection(connection: SshConnectionProfile) {
         ConnectionEditorForm.show(
             activity = this,
             connection = connection,
+            managedKeyStore = applicationContextRef.managedKeyStore,
             requestIdentityFile = { callback -> requestIdentityFile(callback) },
         ) { editedConnection ->
             lifecycleScope.launch {
@@ -259,6 +325,10 @@ class MainFormActivity : AppCompatActivity() {
             return
         }
 
+        deleteConnection(connection)
+    }
+
+    private fun deleteConnection(connection: SshConnectionProfile) {
         lifecycleScope.launch {
             if (confirm(getString(R.string.dialog_delete_connection_title), getString(R.string.dialog_delete_connection_message, connection.name))) {
                 applicationContextRef.deleteConnection(connection.id)

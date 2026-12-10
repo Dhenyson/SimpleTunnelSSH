@@ -9,6 +9,7 @@ class SshConnectionProfile(
     var port: Int = 22,
     var userName: String = "",
     var identityFilePath: String = "",
+    var useManagedKey: Boolean = false,
     var groups: MutableList<TunnelGroup> = mutableListOf(),
 ) {
     fun deepClone(): SshConnectionProfile = SshConnectionProfile(
@@ -18,6 +19,7 @@ class SshConnectionProfile(
         port = port,
         userName = userName,
         identityFilePath = identityFilePath,
+        useManagedKey = useManagedKey,
         groups = groups.map { it.deepClone() }.toMutableList(),
     )
 

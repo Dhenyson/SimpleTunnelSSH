@@ -30,6 +30,9 @@ public:
     [[nodiscard]] Models::TunnelRuntimeSnapshot snapshot() const;
     [[nodiscard]] QList<Models::RuntimeLogEntry> recentLogs() const;
     [[nodiscard]] QString recentLogsText() const;
+    [[nodiscard]] bool isSessionDesired() const;
+    [[nodiscard]] const Models::SshConnectionProfile& activeConnection() const;
+    [[nodiscard]] const QList<Models::TunnelGroup>& activeGroups() const;
 
     void clearLogs();
     void activate(const Models::SshConnectionProfile& connection, const QList<Models::TunnelGroup>& groups);
@@ -38,6 +41,7 @@ public:
 signals:
     void stateChanged(const Models::TunnelRuntimeSnapshot& snapshot);
     void logsChanged();
+    void logEntryAdded(const SimpleTunnelSSH::Core::Models::RuntimeLogEntry& entry);
 
 private slots:
     void startProcess();

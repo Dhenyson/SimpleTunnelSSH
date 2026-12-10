@@ -11,9 +11,10 @@ The Linux version mirrors the Windows project structure as closely as practical 
 
 Planned feature parity with the Windows version includes:
 
-- One active SSH connection at a time
+- Multiple SSH connections active at the same time, each with its own status
 - Per-group and per-port activation
-- Local port conflict detection
+- Local port conflict detection across groups, other active connections, and other programs already listening on the port
+- In-app ed25519 key generation per connection (private key stays in `~/.config/SimpleTunnelSSH/keys/`, never shown; public key and server setup command are one click away)
 - Automatic reconnection with bounded retries
 - Interactive password and passphrase prompts through `SSH_ASKPASS`
 - Tray icon controls and start-minimized behavior
@@ -128,6 +129,7 @@ That file is not the installer and it is not an `.ini` package file.
 
 ## Runtime notes
 
-- The application uses the system `ssh` binary from `openssh-client`.
+- The application uses the system `ssh` and `ssh-keygen` binaries from `openssh-client`.
+- App-generated keys are not included in exported configurations. After importing on another device, generate a new key for those connections.
 - Startup integration is implemented through `~/.config/autostart/simpletunnelssh.desktop`.
 - Configuration import is compatible with the Windows JSON structure used by the existing app.

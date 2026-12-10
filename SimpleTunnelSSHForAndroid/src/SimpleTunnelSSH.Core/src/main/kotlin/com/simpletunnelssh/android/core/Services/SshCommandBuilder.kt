@@ -4,7 +4,15 @@ import com.simpletunnelssh.android.core.models.SshConnectionProfile
 import com.simpletunnelssh.android.core.models.TunnelGroup
 
 object SshCommandBuilder {
-    fun buildArguments(connection: SshConnectionProfile, groups: List<TunnelGroup>): List<String> {
+    /**
+     * [managedKeyPath] is the resolved path of the app-managed private key; it is only used when
+     * [SshConnectionProfile.useManagedKey] is true (and then the custom identity file is ignored).
+     */
+    fun buildArguments(
+        connection: SshConnectionProfile,
+        groups: List<TunnelGroup>,
+        managedKeyPath: String? = null,
+    ): List<String> {
         val arguments = mutableListOf("-N", "-T", "-p", connection.port.toString())
         val flattenedPorts = groups
             .asSequence()
@@ -37,7 +45,11 @@ object SshCommandBuilder {
             "-o", "LogLevel=DEBUG1",
         )
 
-        if (connection.identityFilePath.trim().isNotEmpty()) {
+        if (connection.useManagedKey) {
+            if (!managedKeyPath.isNullOrBlank()) {
+                arguments += listOf("-i", managedKeyPath.trim(), "-o", "IdentitiesOnly=yes")
+            }
+        } else if (connection.identityFilePath.trim().isNotEmpty()) {
             arguments += listOf("-i", connection.identityFilePath.trim())
         }
 

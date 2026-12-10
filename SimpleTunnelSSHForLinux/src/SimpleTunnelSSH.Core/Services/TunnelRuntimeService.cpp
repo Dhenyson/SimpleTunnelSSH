@@ -138,6 +138,21 @@ QString TunnelRuntimeService::recentLogsText() const
     return lines.join('\n');
 }
 
+bool TunnelRuntimeService::isSessionDesired() const
+{
+    return hasDesiredSession();
+}
+
+const Models::SshConnectionProfile& TunnelRuntimeService::activeConnection() const
+{
+    return _activeConnection;
+}
+
+const QList<Models::TunnelGroup>& TunnelRuntimeService::activeGroups() const
+{
+    return _activeGroups;
+}
+
 void TunnelRuntimeService::clearLogs()
 {
     _recentMessages.clear();
@@ -476,6 +491,7 @@ void TunnelRuntimeService::addLog(const QString& level, const QString& message)
         _logEntries.removeFirst();
     }
 
+    emit logEntryAdded(entry);
     raiseLogsChanged();
 }
 
@@ -520,6 +536,7 @@ void TunnelRuntimeService::configureAskPass(QProcessEnvironment& environment)
     environment.insert(QStringLiteral("SSH_ASKPASS_REQUIRE"), QStringLiteral("force"));
     environment.insert(QStringLiteral("SIMPLE_TUNNEL_ASKPASS_MODE"), QStringLiteral("1"));
     environment.insert(QStringLiteral("SIMPLE_TUNNEL_ASKPASS_LOCK_FILE"), askPassLockPath);
+    environment.insert(QStringLiteral("SIMPLE_TUNNEL_ASKPASS_CONNECTION_NAME"), _activeConnection.name);
 
     if (displayValue.trimmed().isEmpty())
     {

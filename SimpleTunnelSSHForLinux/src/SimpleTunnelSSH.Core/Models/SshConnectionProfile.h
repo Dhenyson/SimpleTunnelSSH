@@ -18,6 +18,7 @@ public:
     int port { 22 };
     QString userName;
     QString identityFilePath;
+    bool useManagedKey { false };
     QList<TunnelGroup> groups;
 
     [[nodiscard]] SshConnectionProfile deepClone() const

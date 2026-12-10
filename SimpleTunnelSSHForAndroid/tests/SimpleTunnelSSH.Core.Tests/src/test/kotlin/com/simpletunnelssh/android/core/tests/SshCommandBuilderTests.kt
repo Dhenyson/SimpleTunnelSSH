@@ -51,4 +51,54 @@ class SshCommandBuilderTests {
         assertTrue(arguments.contains("3000:localhost:3000"))
         assertFalse(arguments.contains("4017:localhost:4017"))
     }
+
+    @Test
+    fun `managed key adds identity and IdentitiesOnly`() {
+        val connection = SshConnectionProfile().apply {
+            host = "dev.dhenyson.com"
+            userName = "root"
+            identityFilePath = "/home/user/.ssh/custom_key"
+            useManagedKey = true
+        }
+        val group = TunnelGroup().apply { ports += TunnelPort(localPort = 3000, remoteHost = "localhost", remotePort = 3000) }
+
+        val arguments = SshCommandBuilder.buildArguments(connection, listOf(group), "/data/keys/abc/id_ed25519")
+
+        val identityIndex = arguments.indexOf("-i")
+        assertTrue(identityIndex >= 0)
+        assertEquals("/data/keys/abc/id_ed25519", arguments[identityIndex + 1])
+        assertTrue(arguments.contains("IdentitiesOnly=yes"))
+        assertFalse(arguments.contains("/home/user/.ssh/custom_key"))
+        assertEquals("root@dev.dhenyson.com", arguments.last())
+    }
+
+    @Test
+    fun `custom identity file is unchanged`() {
+        val connection = SshConnectionProfile().apply {
+            host = "dev.dhenyson.com"
+            userName = "root"
+            identityFilePath = " /home/user/.ssh/custom_key "
+        }
+        val group = TunnelGroup().apply { ports += TunnelPort(localPort = 3000, remoteHost = "localhost", remotePort = 3000) }
+
+        val arguments = SshCommandBuilder.buildArguments(connection, listOf(group), "/data/keys/abc/id_ed25519")
+
+        assertEquals("/home/user/.ssh/custom_key", arguments[arguments.indexOf("-i") + 1])
+        assertFalse(arguments.contains("IdentitiesOnly=yes"))
+        assertFalse(arguments.contains("/data/keys/abc/id_ed25519"))
+    }
+
+    @Test
+    fun `no key adds no identity option`() {
+        val connection = SshConnectionProfile().apply {
+            host = "dev.dhenyson.com"
+            userName = "root"
+        }
+        val group = TunnelGroup().apply { ports += TunnelPort(localPort = 3000, remoteHost = "localhost", remotePort = 3000) }
+
+        val arguments = SshCommandBuilder.buildArguments(connection, listOf(group))
+
+        assertFalse(arguments.contains("-i"))
+        assertFalse(arguments.contains("IdentitiesOnly=yes"))
+    }
 }

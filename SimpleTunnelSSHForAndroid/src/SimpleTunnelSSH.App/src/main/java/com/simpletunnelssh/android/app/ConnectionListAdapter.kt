@@ -12,15 +12,16 @@ import java.util.UUID
 
 class ConnectionListAdapter(
     private val onConnectionSelected: (SshConnectionProfile) -> Unit,
+    private val onConnectionLongPressed: (SshConnectionProfile, View) -> Unit,
 ) : RecyclerView.Adapter<ConnectionListAdapter.ConnectionViewHolder>() {
     private var items: List<SshConnectionProfile> = emptyList()
     private var selectedConnectionId: UUID? = null
-    private var runtimeSnapshot: TunnelRuntimeSnapshot = TunnelRuntimeSnapshot.idle()
+    private var runtimeSnapshots: Map<UUID, TunnelRuntimeSnapshot> = emptyMap()
 
-    fun submit(items: List<SshConnectionProfile>, selectedConnectionId: UUID?, runtimeSnapshot: TunnelRuntimeSnapshot) {
+    fun submit(items: List<SshConnectionProfile>, selectedConnectionId: UUID?, runtimeSnapshots: Map<UUID, TunnelRuntimeSnapshot>) {
         this.items = items
         this.selectedConnectionId = selectedConnectionId
-        this.runtimeSnapshot = runtimeSnapshot
+        this.runtimeSnapshots = runtimeSnapshots
         notifyDataSetChanged()
     }
 
@@ -50,17 +51,13 @@ class ConnectionListAdapter(
                 connection.groups.size,
                 connection.groups.sumOf { it.ports.size },
             )
-            val isCurrentConnection = runtimeSnapshot.connectionId == connection.id
+            val runtimeSnapshot = runtimeSnapshots[connection.id]
             val isSelected = selectedConnectionId == connection.id
-            val isActive = runtimeSnapshot.isActive && isCurrentConnection
-            val isBusy = runtimeSnapshot.isConnecting && isCurrentConnection
-            val isAttention = (runtimeSnapshot.isAwaitingAuthentication || runtimeSnapshot.isFaulted) && isCurrentConnection
+            val isActive = runtimeSnapshot?.isActive == true
+            val isBusy = runtimeSnapshot?.isConnecting == true
+            val isAttention = runtimeSnapshot?.isAwaitingAuthentication == true || runtimeSnapshot?.isFaulted == true
 
-            summaryTextView.text = if (isCurrentConnection) {
-                runtimeSnapshot.statusText
-            } else {
-                defaultSummary
-            }
+            summaryTextView.text = runtimeSnapshot?.statusText ?: defaultSummary
 
             val statusColor = when {
                 isActive -> R.color.connection_connected
@@ -72,6 +69,10 @@ class ConnectionListAdapter(
             statusDot.background.setTint(itemView.context.getColor(statusColor))
             cardView.strokeWidth = if (isSelected) itemView.resources.getDimensionPixelSize(R.dimen.selected_stroke_width) else 0
             cardView.setOnClickListener { onConnectionSelected(connection) }
+            cardView.setOnLongClickListener { anchor ->
+                onConnectionLongPressed(connection, anchor)
+                true
+            }
         }
     }
 }

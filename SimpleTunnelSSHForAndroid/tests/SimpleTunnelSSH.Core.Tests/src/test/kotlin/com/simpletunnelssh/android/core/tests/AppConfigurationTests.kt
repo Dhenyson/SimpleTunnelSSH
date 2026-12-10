@@ -66,5 +66,41 @@ class AppConfigurationTests {
             tempDirectory.deleteRecursively()
         }
     }
-}
 
+    @Test
+    fun `useManagedKey round trips through json`() {
+        val configuration = AppConfiguration().apply {
+            connections += SshConnectionProfile().apply {
+                name = "Managed"
+                host = "dev.example.com"
+                userName = "root"
+                identityFilePath = "/keep/this/path"
+                useManagedKey = true
+            }
+        }
+
+        val json = JsonConfigurationStore.serialize(configuration)
+        val parsed = JsonConfigurationStore.parse(json)
+
+        assertTrue(json.contains("\"useManagedKey\": true"))
+        assertTrue(parsed.connections.single().useManagedKey)
+        assertEquals("/keep/this/path", parsed.connections.single().identityFilePath)
+        assertTrue(parsed.connections.single().deepClone().useManagedKey)
+    }
+
+    @Test
+    fun `missing useManagedKey defaults to false`() {
+        val json = """
+            {
+              "schemaVersion": 2,
+              "connections": [
+                { "id": "6f1c3d1e-9a52-4f0e-8a51-2b0f3b7c9d10", "name": "Old", "host": "old.example.com", "userName": "root", "identityFilePath": "" }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = JsonConfigurationStore.parse(json)
+
+        assertFalse(parsed.connections.single().useManagedKey)
+    }
+}

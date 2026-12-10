@@ -8,6 +8,8 @@ import com.simpletunnelssh.android.core.services.AuthenticationPromptType
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 object AskPassPromptHost : AuthenticationPromptHost {
@@ -17,28 +19,31 @@ object AskPassPromptHost : AuthenticationPromptHost {
     private val secretRequests = ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val confirmationRequests = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
+    // Several connections may ask for a secret at the same time: show one prompt activity at a time.
+    private val promptMutex = Mutex()
+
     fun initialize(context: Context) {
         applicationContext = context.applicationContext
     }
 
-    override suspend fun requestSecret(request: AuthenticationPromptRequest): String? {
+    override suspend fun requestSecret(request: AuthenticationPromptRequest): String? = promptMutex.withLock {
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<String?>()
         secretRequests[requestId] = deferred
         launchPrompt(requestId, request)
-        return withTimeoutOrNull(TimeoutMillis) {
+        withTimeoutOrNull(TimeoutMillis) {
             deferred.await()
         }.also {
             secretRequests.remove(requestId)
         }
     }
 
-    override suspend fun requestConfirmation(request: AuthenticationPromptRequest): Boolean {
+    override suspend fun requestConfirmation(request: AuthenticationPromptRequest): Boolean = promptMutex.withLock {
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<Boolean>()
         confirmationRequests[requestId] = deferred
         launchPrompt(requestId, request)
-        return withTimeoutOrNull(TimeoutMillis) {
+        withTimeoutOrNull(TimeoutMillis) {
             deferred.await()
         }.also {
             confirmationRequests.remove(requestId)

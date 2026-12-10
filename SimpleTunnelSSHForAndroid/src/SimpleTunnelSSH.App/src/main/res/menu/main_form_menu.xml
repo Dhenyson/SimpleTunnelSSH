@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
+        android:id="@+id/menuDisconnectAll"
+        android:title="@string/menu_disconnect_all"
+        android:showAsAction="never" />
+    <item
         android:id="@+id/menuImport"
         android:title="@string/menu_import"
         android:showAsAction="never" />

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <QHash>
 #include <QMainWindow>
 
 #include "Models/AppConfiguration.h"
 #include "Models/TunnelRuntimeSnapshot.h"
 
+class QAction;
 class QCloseEvent;
 class QLabel;
 class QListWidget;
@@ -27,7 +29,8 @@ public:
     void applyDefaultWindowSize(const SimpleTunnelSSH::Core::Models::AppSettings& settings);
     void render(
         const SimpleTunnelSSH::Core::Models::AppConfiguration& configuration,
-        const SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot& runtimeSnapshot);
+        const QHash<QUuid, SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot>& runtimeSnapshots);
+    void showStatusMessage(const QString& message);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -51,6 +54,11 @@ private:
     const SimpleTunnelSSH::Core::Models::TunnelPort* getSelectedPort() const;
     void showSelectionMessage(const QString& message);
     void handleConnectButtonClick();
+    void showConnectionContextMenu(const QPoint& position);
+    void updateKeyActions();
+    [[nodiscard]] SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot snapshotFor(const QUuid& connectionId) const;
+    [[nodiscard]] bool isConnectionRunning(const QUuid& connectionId) const;
+    [[nodiscard]] int runningConnectionCount() const;
     void handleToggleGroupButtonClick();
     void handleTogglePortButtonClick();
 
@@ -73,8 +81,11 @@ private:
     QLabel* _statusLabel;
     QLabel* _pathLabel;
     QTimer* _connectionIndicatorTimer;
+    QAction* _disconnectAllAction { nullptr };
+    QAction* _copyPublicKeyAction { nullptr };
+    QAction* _copySetupCommandAction { nullptr };
     SimpleTunnelSSH::Core::Models::AppConfiguration _configuration;
-    SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot _runtimeSnapshot;
+    QHash<QUuid, SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot> _runtimeSnapshots;
     int _connectionIndicatorFrame { 0 };
     bool _suppressColumnWidthPersistence { false };
 };

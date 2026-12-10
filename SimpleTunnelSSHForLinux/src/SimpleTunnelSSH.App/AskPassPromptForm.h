@@ -15,11 +15,11 @@ class AskPassPromptForm final : public QDialog
     Q_OBJECT
 
 public:
-    explicit AskPassPromptForm(const QString& prompt, QWidget* parent = nullptr);
+    explicit AskPassPromptForm(const QString& prompt, const QString& connectionName = {}, QWidget* parent = nullptr);
 
     [[nodiscard]] QString secret() const;
 
-    static std::optional<QString> showPrompt(const QString& prompt);
+    static std::optional<QString> showPrompt(const QString& prompt, const QString& connectionName = {});
 
 private:
     QLabel* _promptLabel;

@@ -1,8 +1,10 @@
 set(SIMPLE_TUNNEL_SSH_CORE_SOURCES
     Infrastructure/AppPaths.cpp
     Services/JsonConfigurationStore.cpp
+    Services/ManagedKeyStore.cpp
     Services/PortConflictDetector.cpp
     Services/SshCommandBuilder.cpp
+    Services/TunnelRuntimeManager.cpp
     Services/TunnelRuntimeService.cpp
 )
 

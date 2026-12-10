@@ -1,5 +1,5 @@
 #define AppName "Simple Tunnel SSH"
-#define AppVersion "0.0.2"
+#define AppVersion "0.2.0"
 #define AppPublisher "Dhenyson"
 #define AppExeName "SimpleTunnelSSH.exe"
 

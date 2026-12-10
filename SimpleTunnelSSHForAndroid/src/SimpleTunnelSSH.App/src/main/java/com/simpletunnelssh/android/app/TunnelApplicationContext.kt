@@ -5,19 +5,22 @@ import android.content.Context
 import com.simpletunnelssh.android.core.models.AppConfiguration
 import com.simpletunnelssh.android.core.models.AppSettings
 import com.simpletunnelssh.android.core.models.PortConflict
+import com.simpletunnelssh.android.core.models.PortConflictKind
 import com.simpletunnelssh.android.core.models.RuntimeLogEntry
 import com.simpletunnelssh.android.core.models.SshConnectionProfile
 import com.simpletunnelssh.android.core.models.TunnelGroup
 import com.simpletunnelssh.android.core.models.TunnelPort
 import com.simpletunnelssh.android.core.models.TunnelRuntimeSnapshot
 import com.simpletunnelssh.android.core.services.JsonConfigurationStore
+import com.simpletunnelssh.android.core.services.ManagedKeyStore
 import com.simpletunnelssh.android.core.services.PortConflictDetector
-import com.simpletunnelssh.android.core.services.TunnelRuntimeService
+import com.simpletunnelssh.android.core.services.TunnelRuntimeManager
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,13 +42,17 @@ class TunnelApplicationContext : Application() {
 
 	private lateinit var configurationStore: JsonConfigurationStore
 	private lateinit var runtimeSessionStore: RuntimeSessionStore
-	private lateinit var runtimeService: TunnelRuntimeService
+	private val configurationLoaded = CompletableDeferred<Unit>()
+	private lateinit var runtimeManager: TunnelRuntimeManager
+
+	lateinit var managedKeyStore: ManagedKeyStore
+		private set
 
 	val configuration: StateFlow<AppConfiguration> = configurationFlow.asStateFlow()
-	val runtimeSnapshot: StateFlow<TunnelRuntimeSnapshot>
-		get() = runtimeService.snapshot
+	val runtimeSnapshots: StateFlow<Map<UUID, TunnelRuntimeSnapshot>>
+		get() = runtimeManager.snapshots
 	val runtimeLogs: StateFlow<List<RuntimeLogEntry>>
-		get() = runtimeService.logs
+		get() = runtimeManager.logs
 
 	override fun onCreate() {
 		super.onCreate()
@@ -54,31 +61,55 @@ class TunnelApplicationContext : Application() {
 		AskPassPromptHost.initialize(this)
 		configurationStore = JsonConfigurationStore(AndroidStartupManager.getConfigurationFile(this))
 		runtimeSessionStore = RuntimeSessionStore(AndroidStartupManager.getRuntimeStateFile(this))
-		runtimeService = TunnelRuntimeService(AskPassPromptHost)
+		managedKeyStore = ManagedKeyStore(AndroidStartupManager.getAppDirectory(this))
+		runtimeManager = TunnelRuntimeManager(
+			authenticationPromptHost = AskPassPromptHost,
+			managedKeyPathResolver = { connectionId -> managedKeyStore.privateKeyPath(connectionId).absolutePath },
+		)
 
 		applicationScope.launch {
-			configurationFlow.value = withContext(Dispatchers.IO) {
-				configurationStore.load()
+			try {
+				configurationFlow.value = withContext(Dispatchers.IO) {
+					configurationStore.load()
+				}
+			} finally {
+				configurationLoaded.complete(Unit)
 			}
 		}
 
 		applicationScope.launch {
-			runtimeSnapshot.collect { snapshot ->
-				withContext(Dispatchers.IO) {
-					if (snapshot.connectionId != null && (snapshot.isConnecting || snapshot.isActive || snapshot.isAwaitingAuthentication || snapshot.isFaulted)) {
-						runtimeSessionStore.save(
-							RuntimeSessionState(
-								connectionId = snapshot.connectionId,
-								activeGroupIds = snapshot.activeGroupIds.toMutableList(),
-								shouldRestore = true,
-							),
+			// Skip the initial (empty) value so a pending boot restore state is not wiped before it is read.
+			runtimeSnapshots.drop(1).collect { snapshots ->
+				val states = snapshots.mapNotNull { (connectionId, snapshot) ->
+					if (snapshot.isConnecting || snapshot.isActive || snapshot.isAwaitingAuthentication || snapshot.isFaulted) {
+						RuntimeSessionState(
+							connectionId = connectionId,
+							activeGroupIds = snapshot.activeGroupIds.toMutableList(),
+							shouldRestore = true,
 						)
 					} else {
-						runtimeSessionStore.clear()
+						null
 					}
+				}
+
+				withContext(Dispatchers.IO) {
+					runtimeSessionStore.save(states)
 				}
 			}
 		}
+	}
+
+	fun snapshotFor(connectionId: UUID): TunnelRuntimeSnapshot = runtimeManager.snapshot(connectionId)
+
+	/** Running (connecting, connected, awaiting authentication) or faulted. */
+	fun isConnectionRunning(connectionId: UUID): Boolean = runtimeManager.hasSession(connectionId)
+
+	fun hasAnyActiveSession(): Boolean = runtimeManager.hasAnySession()
+
+	fun runningConnectionCount(): Int = runtimeManager.runningCount()
+
+	fun hasExistingManagedKey(connection: SshConnectionProfile): Boolean {
+		return connection.useManagedKey && managedKeyStore.hasKey(connection.id)
 	}
 
 	suspend fun rememberLastSelectedConnection(connectionId: UUID?) {
@@ -113,17 +144,15 @@ class TunnelApplicationContext : Application() {
 
 			updated.connections[index] = connection.deepClone()
 			persistConfiguration(updated)
-			reapplyMessage = if (runtimeSnapshot.value.connectionId == connection.id) reapplyRuntimeInternal() else null
+			reapplyMessage = if (isConnectionRunning(connection.id)) reapplyRuntimeInternal(connection.id) else null
 		}
 
 		return reapplyMessage
 	}
 
 	suspend fun deleteConnection(connectionId: UUID): OperationMessage? {
-		val activeConnectionId = runtimeSnapshot.value.connectionId
-
-		if (activeConnectionId == connectionId) {
-			runtimeService.deactivate()
+		if (isConnectionRunning(connectionId)) {
+			runtimeManager.deactivate(connectionId)
 		}
 
 		configurationMutex.withLock {
@@ -134,6 +163,10 @@ class TunnelApplicationContext : Application() {
 				}
 			}
 			persistConfiguration(updated)
+		}
+
+		withContext(Dispatchers.IO) {
+			managedKeyStore.delete(connectionId)
 		}
 
 		return null
@@ -166,14 +199,14 @@ class TunnelApplicationContext : Application() {
 				isEnabled = ports.any { it.isEnabled } && isEnabled
 			}
 			persistConfiguration(updated)
-			reapplyMessage = if (runtimeSnapshot.value.connectionId == connectionId) reapplyRuntimeInternal() else null
+			reapplyMessage = if (isConnectionRunning(connectionId)) reapplyRuntimeInternal(connectionId) else null
 		}
 
 		return reapplyMessage
 	}
 
 	suspend fun deleteGroup(connectionId: UUID, groupId: UUID): OperationMessage? {
-		val shouldReapply = runtimeSnapshot.value.connectionId == connectionId && runtimeSnapshot.value.activeGroupIds.contains(groupId)
+		val shouldReapply = isConnectionRunning(connectionId) && snapshotFor(connectionId).activeGroupIds.contains(groupId)
 		val reapplyMessage: OperationMessage?
 
 		configurationMutex.withLock {
@@ -181,7 +214,7 @@ class TunnelApplicationContext : Application() {
 			val connection = updated.connections.firstOrNull { it.id == connectionId } ?: return null
 			connection.groups.removeAll { it.id == groupId }
 			persistConfiguration(updated)
-			reapplyMessage = if (shouldReapply) reapplyRuntimeInternal(showConflictMessage = false) else null
+			reapplyMessage = if (shouldReapply) reapplyRuntimeInternal(connectionId, showConflictMessage = false) else null
 		}
 
 		return reapplyMessage
@@ -197,12 +230,17 @@ class TunnelApplicationContext : Application() {
 		}
 
 		group.ports.add(port.deepClone())
+
+		if (isConnectionRunning(connectionId) && group.isEnabled) {
+			blockingConflictMessage(updated.connections.first { it.id == connectionId })?.let { return it }
+		}
+
 		configurationMutex.withLock {
 			persistConfiguration(updated)
 		}
 
-		return if (runtimeSnapshot.value.connectionId == connectionId && group.isEnabled) {
-			reapplyRuntimeInternal()
+		return if (isConnectionRunning(connectionId) && group.isEnabled) {
+			reapplyRuntimeInternal(connectionId)
 		} else {
 			null
 		}
@@ -228,12 +266,16 @@ class TunnelApplicationContext : Application() {
 			group.isEnabled = false
 		}
 
+		if (isConnectionRunning(connectionId) && group.isEnabled) {
+			blockingConflictMessage(updated.connections.first { it.id == connectionId })?.let { return it }
+		}
+
 		configurationMutex.withLock {
 			persistConfiguration(updated)
 		}
 
-		return if (runtimeSnapshot.value.connectionId == connectionId && group.isEnabled) {
-			reapplyRuntimeInternal()
+		return if (isConnectionRunning(connectionId) && group.isEnabled) {
+			reapplyRuntimeInternal(connectionId)
 		} else {
 			null
 		}
@@ -243,7 +285,7 @@ class TunnelApplicationContext : Application() {
 		val updated = configurationFlow.value.deepClone()
 		val group = updated.connections.firstOrNull { it.id == connectionId }?.groups?.firstOrNull { it.id == groupId }
 			?: return null
-		val shouldReapply = runtimeSnapshot.value.connectionId == connectionId && runtimeSnapshot.value.activeGroupIds.contains(groupId)
+		val shouldReapply = isConnectionRunning(connectionId) && snapshotFor(connectionId).activeGroupIds.contains(groupId)
 
 		group.ports.removeAll { it.id == portId }
 		if (group.ports.none { it.isEnabled }) {
@@ -254,15 +296,13 @@ class TunnelApplicationContext : Application() {
 			persistConfiguration(updated)
 		}
 
-		return if (shouldReapply) reapplyRuntimeInternal(showConflictMessage = false) else null
+		return if (shouldReapply) reapplyRuntimeInternal(connectionId, showConflictMessage = false) else null
 	}
 
 	suspend fun activateConnection(
 		connectionId: UUID,
 		groupIds: List<UUID>,
-		confirmSwitchConnection: suspend () -> Boolean,
 	): OperationMessage? {
-		val snapshot = runtimeSnapshot.value
 		val configuration = configurationFlow.value.deepClone()
 		val connection = configuration.connections.firstOrNull { it.id == connectionId }
 			?: return null
@@ -278,14 +318,12 @@ class TunnelApplicationContext : Application() {
 			return OperationMessage("No active port", "Activate at least one port before activating the connection.")
 		}
 
-		val conflicts = PortConflictDetector.detect(runnableGroups)
+		managedKeyMissingMessage(connection)?.let { return it }
+
+		val conflicts = detectConflicts(connection, runnableGroups)
 
 		if (conflicts.isNotEmpty()) {
-			return OperationMessage("Port conflict detected", buildConflictMessage(conflicts), true)
-		}
-
-		if (snapshot.connectionId != null && snapshot.connectionId != connectionId && !confirmSwitchConnection()) {
-			return null
+			return OperationMessage(PortConflictDetector.ConflictTitle, PortConflictDetector.buildMessage(conflicts), true)
 		}
 
 		configurationMutex.withLock {
@@ -299,12 +337,16 @@ class TunnelApplicationContext : Application() {
 		}
 
 		TunnelForegroundService.ensureRunning(this)
-		runtimeService.activate(connection.deepClone(), runnableGroups)
+		runtimeManager.activate(connection.deepClone(), runnableGroups)
 		return null
 	}
 
-	suspend fun deactivateConnection() {
-		runtimeService.deactivate()
+	suspend fun deactivateConnection(connectionId: UUID) {
+		runtimeManager.deactivate(connectionId)
+	}
+
+	suspend fun deactivateAllConnections() {
+		runtimeManager.deactivateAll()
 		withContext(Dispatchers.IO) {
 			runtimeSessionStore.clear()
 		}
@@ -334,8 +376,8 @@ class TunnelApplicationContext : Application() {
 		if (activeSelection.isEmpty()) {
 			applyGroupSelection(connection, emptySet())
 			configurationMutex.withLock { persistConfiguration(updated) }
-			if (runtimeSnapshot.value.connectionId == connectionId) {
-				deactivateConnection()
+			if (isConnectionRunning(connectionId)) {
+				deactivateConnection(connectionId)
 			}
 			return null
 		}
@@ -350,8 +392,8 @@ class TunnelApplicationContext : Application() {
 		if (runnableGroups.isEmpty()) {
 			applyGroupSelection(connection, emptySet())
 			configurationMutex.withLock { persistConfiguration(updated) }
-			if (runtimeSnapshot.value.connectionId == connectionId) {
-				deactivateConnection()
+			if (isConnectionRunning(connectionId)) {
+				deactivateConnection(connectionId)
 			}
 			return null
 		}
@@ -382,15 +424,26 @@ class TunnelApplicationContext : Application() {
 		}
 
 		if (conflicts.isNotEmpty()) {
-			return OperationMessage("Port conflict detected", buildConflictMessage(conflicts), true)
+			return OperationMessage(PortConflictDetector.ConflictTitle, PortConflictDetector.buildMessage(conflicts), true)
+		}
+
+		if (isConnectionRunning(connectionId)) {
+			val externalConflicts = detectConflicts(connection, runnableGroups).filter { it.kind != PortConflictKind.SameConnection }
+			if (externalConflicts.isNotEmpty()) {
+				return OperationMessage(PortConflictDetector.ConflictTitle, PortConflictDetector.buildMessage(externalConflicts), true)
+			}
 		}
 
 		applyGroupSelection(connection, runnableGroups.mapTo(mutableSetOf()) { it.id })
 		configurationMutex.withLock { persistConfiguration(updated) }
 
-		if (runtimeSnapshot.value.connectionId == connectionId) {
+		if (isConnectionRunning(connectionId)) {
+			managedKeyMissingMessage(connection)?.let {
+				deactivateConnection(connectionId)
+				return it
+			}
 			TunnelForegroundService.ensureRunning(this)
-			runtimeService.activate(connection.deepClone(), runnableGroups)
+			runtimeManager.activate(connection.deepClone(), runnableGroups)
 		}
 
 		return null
@@ -419,14 +472,23 @@ class TunnelApplicationContext : Application() {
 			if (conflicts.isNotEmpty()) {
 				port.isEnabled = previousPortState
 				group.isEnabled = previousGroupState
-				return OperationMessage("Port conflict detected", buildConflictMessage(conflicts), true)
+				return OperationMessage(PortConflictDetector.ConflictTitle, PortConflictDetector.buildMessage(conflicts), true)
+			}
+
+			if (isConnectionRunning(connectionId)) {
+				val blockingMessage = blockingConflictMessage(connection)
+				if (blockingMessage != null) {
+					port.isEnabled = previousPortState
+					group.isEnabled = previousGroupState
+					return blockingMessage
+				}
 			}
 		}
 
 		configurationMutex.withLock { persistConfiguration(updated) }
 
-		if (runtimeSnapshot.value.connectionId == connectionId && runtimeSnapshot.value.activeGroupIds.contains(groupId)) {
-			return reapplyRuntimeInternal(showConflictMessage = false)
+		if (isConnectionRunning(connectionId) && snapshotFor(connectionId).activeGroupIds.contains(groupId)) {
+			return reapplyRuntimeInternal(connectionId, showConflictMessage = false)
 		}
 
 		return null
@@ -442,49 +504,53 @@ class TunnelApplicationContext : Application() {
 	}
 
 	suspend fun replaceConfiguration(configuration: AppConfiguration) {
-		runtimeService.deactivate()
+		runtimeManager.deactivateAll()
 		configurationMutex.withLock {
 			persistConfiguration(configuration)
 		}
 	}
 
+	fun launchBootRestore() {
+		applicationScope.launch {
+			restoreOnBootIfNeeded()
+		}
+	}
+
 	suspend fun restoreOnBootIfNeeded() {
-		val snapshot = runtimeSnapshot.value
-		if (snapshot.connectionId != null || !configurationFlow.value.settings.launchAtStartup) {
+		configurationLoaded.await()
+
+		if (runtimeManager.hasAnySession() || !configurationFlow.value.settings.launchAtStartup) {
 			return
 		}
 
-		val runtimeState = withContext(Dispatchers.IO) {
+		val runtimeStates = withContext(Dispatchers.IO) {
 			runtimeSessionStore.load()
 		}
 
-		if (!runtimeState.shouldRestore || runtimeState.connectionId == null) {
-			return
+		runtimeStates.forEach { runtimeState ->
+			val connectionId = runtimeState.connectionId ?: return@forEach
+			activateConnection(connectionId, runtimeState.activeGroupIds)
 		}
 
-		val feedback = activateConnection(runtimeState.connectionId!!, runtimeState.activeGroupIds, confirmSwitchConnection = { true })
-
-		if (feedback != null) {
+		if (!runtimeManager.hasAnySession()) {
 			withContext(Dispatchers.IO) {
 				runtimeSessionStore.clear()
 			}
 		}
 	}
 
-	fun recentLogsText(): String = runtimeService.recentLogsText()
+	fun recentLogsText(): String = runtimeManager.recentLogsText()
 
 	fun clearRuntimeLogs() {
-		runtimeService.clearLogs()
+		runtimeManager.clearLogs()
 	}
 
 	fun configurationFilePath(): String = AndroidStartupManager.getConfigurationFile(this).absolutePath
 
-	private suspend fun reapplyRuntimeInternal(showConflictMessage: Boolean = true): OperationMessage? {
-		val snapshot = runtimeSnapshot.value
-		val connectionId = snapshot.connectionId ?: return null
+	private suspend fun reapplyRuntimeInternal(connectionId: UUID, showConflictMessage: Boolean = true): OperationMessage? {
 		val connection = configurationFlow.value.connections.firstOrNull { it.id == connectionId }
 			?: run {
-				runtimeService.deactivate()
+				runtimeManager.deactivate(connectionId)
 				return null
 			}
 
@@ -492,17 +558,23 @@ class TunnelApplicationContext : Application() {
 		val runnableGroups = getRunnableGroups(enabledGroups)
 
 		if (runnableGroups.isEmpty()) {
-			runtimeService.deactivate()
+			runtimeManager.deactivate(connectionId)
 			return null
 		}
 
-		val conflicts = PortConflictDetector.detect(runnableGroups)
+		managedKeyMissingMessage(connection)?.let {
+			runtimeManager.deactivate(connectionId)
+			return it
+		}
+
+		val conflicts = detectConflicts(connection, runnableGroups)
 		if (conflicts.isNotEmpty()) {
-			runtimeService.deactivate()
+			runtimeManager.deactivate(connectionId)
 			return if (showConflictMessage) {
 				OperationMessage(
-					"Active tunnel stopped",
-					"The active tunnel was stopped because the updated configuration created a port conflict. Review the active groups and ports, then activate the connection again.",
+					PortConflictDetector.ConflictTitle,
+					"The tunnel for '${connection.name}' was stopped because the updated configuration created a port conflict:\n" +
+						PortConflictDetector.buildMessage(conflicts),
 					true,
 				)
 			} else {
@@ -511,8 +583,40 @@ class TunnelApplicationContext : Application() {
 		}
 
 		TunnelForegroundService.ensureRunning(this)
-		runtimeService.activate(connection.deepClone(), runnableGroups)
+		runtimeManager.activate(connection.deepClone(), runnableGroups)
 		return null
+	}
+
+	/** Same-connection, other-connection and system conflicts for [runnableGroups] of [connection]. */
+	private suspend fun detectConflicts(connection: SshConnectionProfile, runnableGroups: List<TunnelGroup>): List<PortConflict> {
+		val activeForwards = runtimeManager.activeForwards()
+		return withContext(Dispatchers.IO) {
+			PortConflictDetector.detect(connection.id, runnableGroups, activeForwards, PortConflictDetector::isLocalPortBindable)
+		}
+	}
+
+	/** For changes on a running connection: block when the new selection collides with another connection or program. */
+	private suspend fun blockingConflictMessage(connection: SshConnectionProfile): OperationMessage? {
+		val runnableGroups = getRunnableGroups(connection.groups.filter { it.isEnabled }.map { it.deepClone() })
+		val conflicts = detectConflicts(connection, runnableGroups).filter { it.kind != PortConflictKind.SameConnection }
+
+		return if (conflicts.isEmpty()) {
+			null
+		} else {
+			OperationMessage(PortConflictDetector.ConflictTitle, PortConflictDetector.buildMessage(conflicts), true)
+		}
+	}
+
+	private fun managedKeyMissingMessage(connection: SshConnectionProfile): OperationMessage? {
+		if (!connection.useManagedKey || managedKeyStore.hasKey(connection.id)) {
+			return null
+		}
+
+		return OperationMessage(
+			getString(R.string.dialog_managed_key_missing_title),
+			getString(R.string.dialog_managed_key_missing_message, connection.name),
+			true,
+		)
 	}
 
 	private suspend fun persistConfiguration(configuration: AppConfiguration) {
@@ -555,12 +659,6 @@ class TunnelApplicationContext : Application() {
 	private fun applyGroupSelection(connection: SshConnectionProfile, activeGroupIds: Set<UUID>) {
 		connection.groups.forEach { group ->
 			group.isEnabled = activeGroupIds.contains(group.id)
-		}
-	}
-
-	private fun buildConflictMessage(conflicts: List<PortConflict>): String {
-		return conflicts.joinToString(separator = "\n") { conflict ->
-			"Local port ${conflict.localPort} is used by '${conflict.firstGroupName}' and '${conflict.secondGroupName}'."
 		}
 	}
 }

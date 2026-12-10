@@ -35,6 +35,7 @@ import kotlinx.coroutines.sync.withLock
 class TunnelRuntimeService(
     private val authenticationPromptHost: AuthenticationPromptHost,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onLog: ((RuntimeLogEntry) -> Unit)? = null,
 ) {
     companion object {
         const val MaxReconnectAttempts: Int = 5
@@ -43,6 +44,11 @@ class TunnelRuntimeService(
         private val timestampFormatter: DateTimeFormatter = DateTimeFormatter
             .ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
             .withZone(ZoneId.systemDefault())
+
+        fun authenticationTitle(prefix: String, connection: SshConnectionProfile): String {
+            val connectionName = connection.name.trim().ifEmpty { connection.getEndpointLabel() }
+            return "$prefix \u2013 $connectionName"
+        }
 
         fun preferredAuthenticationsFor(identityFilePath: String): String {
             return if (identityFilePath.trim().isNotEmpty()) {
@@ -104,18 +110,17 @@ class TunnelRuntimeService(
     private var faultedConnectionId = activeConnection?.id
     private var stopRequested: Boolean = false
 
-    init {
-        JSch.setLogger(object : Logger {
-            override fun isEnabled(level: Int): Boolean = true
+    // Per-instance JSch logger: several sessions can run at the same time, so the static JSch.setLogger must not be used.
+    private val jschLogger = object : Logger {
+        override fun isEnabled(level: Int): Boolean = true
 
-            override fun log(level: Int, message: String?) {
-                val normalizedMessage = message?.trim().orEmpty()
+        override fun log(level: Int, message: String?) {
+            val normalizedMessage = message?.trim().orEmpty()
 
-                if (normalizedMessage.isNotEmpty()) {
-                    addLog(mapLogLevel(level), normalizedMessage)
-                }
+            if (normalizedMessage.isNotEmpty()) {
+                addLog(mapLogLevel(level), normalizedMessage)
             }
-        })
+        }
     }
 
     val snapshot: StateFlow<TunnelRuntimeSnapshot> = snapshotFlow.asStateFlow()
@@ -292,6 +297,7 @@ class TunnelRuntimeService(
         groups: List<TunnelGroup>,
     ): Session {
         val jsch = JSch()
+        jsch.setInstanceLogger(jschLogger)
         val identityFilePath = connection.identityFilePath.trim()
         val promptingUserInfo = PromptingUserInfo(connection)
         val preferredAuthentications = preferredAuthenticationsFor(identityFilePath)
@@ -415,9 +421,11 @@ class TunnelRuntimeService(
             return
         }
 
-        val nextEntries = (logsFlow.value + RuntimeLogEntry(Instant.now(), level, normalizedMessage))
+        val entry = RuntimeLogEntry(Instant.now(), level, normalizedMessage)
+        val nextEntries = (logsFlow.value + entry)
             .takeLast(MaxLogEntries)
         logsFlow.value = nextEntries
+        onLog?.invoke(entry)
     }
 
     private fun isAuthenticationFailureMessage(message: String): Boolean {
@@ -445,7 +453,7 @@ class TunnelRuntimeService(
         override fun promptPassword(message: String?): Boolean {
             password = requestSecret(
                 AuthenticationPromptType.Password,
-                "SSH Authentication",
+                authenticationTitle("SSH Authentication", connection),
                 message?.ifBlank { "Enter the SSH password for ${connection.getEndpointLabel()}." }
                     ?: "Enter the SSH password for ${connection.getEndpointLabel()}.",
             )
@@ -455,7 +463,7 @@ class TunnelRuntimeService(
         override fun promptPassphrase(message: String?): Boolean {
             passphrase = requestSecret(
                 AuthenticationPromptType.Passphrase,
-                "SSH Passphrase",
+                authenticationTitle("SSH Passphrase", connection),
                 message?.ifBlank { "Enter the SSH key passphrase for ${connection.getEndpointLabel()}." }
                     ?: "Enter the SSH key passphrase for ${connection.getEndpointLabel()}.",
             )
@@ -472,7 +480,7 @@ class TunnelRuntimeService(
                     authenticationPromptHost.requestConfirmation(
                         AuthenticationPromptRequest(
                             type = AuthenticationPromptType.Confirmation,
-                            title = "SSH Confirmation",
+                            title = authenticationTitle("SSH Confirmation", connection),
                             message = message?.trim().orEmpty().ifBlank {
                                 "Approve the SSH request for ${connection.getEndpointLabel()}?"
                             },
@@ -492,7 +500,7 @@ class TunnelRuntimeService(
                 authenticationPromptHost.showMessage(
                     AuthenticationPromptRequest(
                         type = AuthenticationPromptType.Confirmation,
-                        title = "SSH Message",
+                        title = authenticationTitle("SSH Message", connection),
                         message = normalizedMessage,
                     ),
                 )
@@ -511,7 +519,7 @@ class TunnelRuntimeService(
                     "Enter the SSH password for ${connection.getEndpointLabel()}."
                 }
             }
-            val secret = requestSecret(AuthenticationPromptType.Password, "SSH Authentication", promptMessage)
+            val secret = requestSecret(AuthenticationPromptType.Password, authenticationTitle("SSH Authentication", connection), promptMessage)
             return if (secret.isNullOrBlank()) null else arrayOf(secret)
         }
 

@@ -67,6 +67,7 @@ class JsonConfigurationStore(
             addProperty("port", connection.port)
             addProperty("userName", connection.userName)
             addProperty("identityFilePath", connection.identityFilePath)
+            addProperty("useManagedKey", connection.useManagedKey)
             add("groups", JsonArray().apply { connection.groups.forEach { add(toJson(it)) } })
         }
 
@@ -132,6 +133,7 @@ class JsonConfigurationStore(
                 port = objectValue.optionalInt("port", 22),
                 userName = objectValue.optionalString("userName"),
                 identityFilePath = objectValue.optionalString("identityFilePath"),
+                useManagedKey = objectValue.optionalBoolean("useManagedKey", false),
             )
 
             objectValue.optionalArray("groups")?.forEachObject {

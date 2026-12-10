@@ -1,6 +1,7 @@
 add_executable(SimpleTunnelSSH.Core.Tests
     PortConflictDetectorTests.cpp
     SshCommandBuilderTests.cpp
+    MultiConnectionTests.cpp
     main.cpp
 )
 

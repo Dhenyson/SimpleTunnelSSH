@@ -13,26 +13,27 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     private readonly SynchronizationContext _synchronizationContext;
     private readonly JsonConfigurationStore _configurationStore;
-    private readonly TunnelRuntimeService _runtimeService;
+    private readonly TunnelRuntimeManager _runtimeManager;
+    private readonly ManagedKeyStore _managedKeyStore;
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _trayMenu;
 
+    private readonly Dictionary<Guid, int> _transitionDepths = [];
+
     private AppConfiguration _configuration = new();
-    private TunnelRuntimeSnapshot _runtimeSnapshot = TunnelRuntimeSnapshot.Idle;
     private MainForm? _mainForm;
     private LogViewerForm? _logViewerForm;
     private bool _exitRequested;
     private bool _minimizeHintShown;
-    private Guid? _transitionConnectionId;
-    private int _transitionDepth;
 
     public TunnelApplicationContext()
     {
         _synchronizationContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _configurationStore = new JsonConfigurationStore(AppPaths.GetConfigurationFilePath());
-        _runtimeService = new TunnelRuntimeService();
-        _runtimeService.StateChanged += OnRuntimeStateChanged;
-        _runtimeService.LogsChanged += OnRuntimeLogsChanged;
+        _managedKeyStore = new ManagedKeyStore();
+        _runtimeManager = new TunnelRuntimeManager();
+        _runtimeManager.StateChanged += OnRuntimeStateChanged;
+        _runtimeManager.LogsChanged += OnRuntimeLogsChanged;
 
         _trayMenu = new ContextMenuStrip();
         AppTheme.ApplyToolStripTheme(_trayMenu);
@@ -57,7 +58,44 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     public AppConfiguration Configuration => _configuration;
 
-    public TunnelRuntimeSnapshot RuntimeSnapshot => _runtimeSnapshot;
+    public IReadOnlyDictionary<Guid, TunnelRuntimeSnapshot> RuntimeSnapshots => _runtimeManager.GetAllSnapshots();
+
+    public TunnelRuntimeSnapshot GetRuntimeSnapshot(Guid connectionId)
+    {
+        return _runtimeManager.GetSnapshot(connectionId);
+    }
+
+    /// <summary>
+    /// True when the connection is connecting, connected or awaiting authentication.
+    /// </summary>
+    public bool IsConnectionRunning(Guid connectionId)
+    {
+        return _runtimeManager.IsSessionDesired(connectionId);
+    }
+
+    /// <summary>
+    /// True when the connection is running or faulted (it can be disconnected).
+    /// </summary>
+    public bool HasRuntimeSession(Guid connectionId)
+    {
+        return _runtimeManager.HasSession(connectionId);
+    }
+
+    public bool HasManagedKeyToCopy(Guid connectionId)
+    {
+        return FindConnection(connectionId)?.UseManagedKey == true && _managedKeyStore.HasKey(connectionId);
+    }
+
+    public string? GetManagedPublicKey(Guid connectionId)
+    {
+        return HasManagedKeyToCopy(connectionId) ? _managedKeyStore.ReadPublicKey(connectionId) : null;
+    }
+
+    public string? GetManagedServerSetupCommand(Guid connectionId)
+    {
+        var publicKey = GetManagedPublicKey(connectionId);
+        return publicKey is null ? null : ManagedKeyStore.BuildServerSetupCommand(publicKey);
+    }
 
     public IReadOnlyCollection<Guid> GetDraftSelection(Guid connectionId)
     {
@@ -69,8 +107,13 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     public bool IsConnectionTransitioning(Guid connectionId)
     {
-        return (_transitionDepth > 0 && _transitionConnectionId == connectionId)
-            || (_runtimeSnapshot.IsConnecting && !_runtimeSnapshot.IsAwaitingAuthentication && _runtimeSnapshot.ConnectionId == connectionId);
+        if (_transitionDepths.ContainsKey(connectionId))
+        {
+            return true;
+        }
+
+        var snapshot = _runtimeManager.GetSnapshot(connectionId);
+        return snapshot.IsConnecting && !snapshot.IsAwaitingAuthentication;
     }
 
     public void SetLastSelectedConnection(Guid? connectionId)
@@ -98,7 +141,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             _mainForm = new MainForm(this, _configuration.Settings.DeepClone());
         }
 
-        _mainForm.Render(_configuration, _runtimeSnapshot);
+        _mainForm.Render(_configuration, _runtimeManager.GetAllSnapshots());
         _mainForm.Show();
         _mainForm.WindowState = FormWindowState.Normal;
         _mainForm.Activate();
@@ -112,7 +155,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             _logViewerForm.FormClosed += (_, _) => _logViewerForm = null;
         }
 
-        _logViewerForm.Render(_runtimeService.GetRecentLogs(), _configuration.Settings.LogColumnWidths);
+        _logViewerForm.Render(_runtimeManager.GetRecentLogs(), _configuration.Settings.LogColumnWidths);
         _logViewerForm.Show();
         _logViewerForm.WindowState = FormWindowState.Normal;
         _logViewerForm.Activate();
@@ -195,17 +238,17 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     public void ClearRuntimeLogs()
     {
-        _runtimeService.ClearLogs();
+        _runtimeManager.ClearLogs();
     }
 
     public string GetRuntimeLogsText()
     {
-        return _runtimeService.GetRecentLogsText();
+        return _runtimeManager.GetRecentLogsText();
     }
 
     public async Task AddConnectionAsync(IWin32Window owner)
     {
-        var connection = ConnectionEditorForm.ShowDialog(owner, null);
+        var connection = ConnectionEditorForm.ShowDialog(owner, null, _managedKeyStore);
 
         if (connection is null)
         {
@@ -228,7 +271,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        var editedConnection = ConnectionEditorForm.ShowDialog(owner, _configuration.Connections[index]);
+        var editedConnection = ConnectionEditorForm.ShowDialog(owner, _configuration.Connections[index], _managedKeyStore);
 
         if (editedConnection is null)
         {
@@ -238,9 +281,9 @@ public sealed class TunnelApplicationContext : ApplicationContext
         _configuration.Connections[index] = editedConnection;
         await PersistConfigurationAsync().ConfigureAwait(true);
 
-        if (_runtimeSnapshot.ConnectionId == editedConnection.Id)
+        if (IsConnectionRunning(editedConnection.Id))
         {
-            await ReapplyRuntimeAsync(owner).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(editedConnection.Id, owner).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -267,12 +310,26 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        if (_runtimeSnapshot.ConnectionId == connectionId)
+        if (HasRuntimeSession(connectionId))
         {
-            await RunConnectionTransitionAsync(connectionId, () => _runtimeService.DeactivateAsync()).ConfigureAwait(true);
+            await RunConnectionTransitionAsync(connectionId, () => _runtimeManager.DeactivateAsync(connectionId)).ConfigureAwait(true);
         }
 
         _configuration.Connections.RemoveAll(currentConnection => currentConnection.Id == connectionId);
+
+        try
+        {
+            _managedKeyStore.Delete(connectionId);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(
+                owner,
+                $"The connection was deleted, but its key could not be removed: {exception.Message}",
+                "Delete connection",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
 
         if (_configuration.LastSelectedConnectionId == connectionId)
         {
@@ -349,14 +406,14 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        var shouldReapply = _runtimeSnapshot.ConnectionId == connection.Id && group.IsEnabled;
+        var shouldReapply = IsConnectionRunning(connection.Id) && group.IsEnabled;
         connection.Groups.RemoveAll(currentGroup => currentGroup.Id == groupId);
 
         await PersistConfigurationAsync().ConfigureAwait(true);
 
         if (shouldReapply)
         {
-            await ReapplyRuntimeAsync(owner, showConflictMessage: false).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(connection.Id, owner, showConflictMessage: false).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -364,9 +421,10 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     public async Task AddPortAsync(Guid connectionId, Guid groupId, IWin32Window owner)
     {
+        var connection = FindConnection(connectionId);
         var group = FindGroup(connectionId, groupId);
 
-        if (group is null)
+        if (connection is null || group is null)
         {
             return;
         }
@@ -379,11 +437,19 @@ public sealed class TunnelApplicationContext : ApplicationContext
         }
 
         group.Ports.Add(port);
+
+        if (group.IsEnabled && BlockOnExternalConflicts(connection, owner))
+        {
+            group.Ports.Remove(port);
+            RefreshUi();
+            return;
+        }
+
         await PersistConfigurationAsync().ConfigureAwait(true);
 
-        if (_runtimeSnapshot.ConnectionId == connectionId && group.IsEnabled)
+        if (IsConnectionRunning(connectionId) && group.IsEnabled)
         {
-            await ReapplyRuntimeAsync(owner).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(connectionId, owner).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -391,9 +457,10 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     public async Task EditPortAsync(Guid connectionId, Guid groupId, Guid portId, IWin32Window owner)
     {
+        var connection = FindConnection(connectionId);
         var group = FindGroup(connectionId, groupId);
 
-        if (group is null)
+        if (connection is null || group is null)
         {
             return;
         }
@@ -412,22 +479,28 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        currentPort.Description = editedPort.Description;
-        currentPort.IsEnabled = editedPort.IsEnabled;
-        currentPort.LocalPort = editedPort.LocalPort;
-        currentPort.RemoteHost = editedPort.RemoteHost;
-        currentPort.RemotePort = editedPort.RemotePort;
+        var previousPort = currentPort.DeepClone();
+        var previousGroupState = group.IsEnabled;
+        CopyPortValues(editedPort, currentPort);
 
         if (!group.Ports.Any(static port => port.IsEnabled))
         {
             group.IsEnabled = false;
         }
 
+        if (group.IsEnabled && BlockOnExternalConflicts(connection, owner))
+        {
+            CopyPortValues(previousPort, currentPort);
+            group.IsEnabled = previousGroupState;
+            RefreshUi();
+            return;
+        }
+
         await PersistConfigurationAsync().ConfigureAwait(true);
 
-        if (_runtimeSnapshot.ConnectionId == connectionId && group.IsEnabled)
+        if (IsConnectionRunning(connectionId) && group.IsEnabled)
         {
-            await ReapplyRuntimeAsync(owner).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(connectionId, owner).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -455,7 +528,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        var shouldReapply = _runtimeSnapshot.ConnectionId == connectionId && _runtimeSnapshot.ActiveGroupIds.Contains(groupId);
+        var shouldReapply = IsRunningWithGroup(connectionId, groupId);
         group.Ports.RemoveAll(currentPort => currentPort.Id == portId);
 
         if (!group.Ports.Any(static currentPort => currentPort.IsEnabled))
@@ -467,7 +540,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
         if (shouldReapply)
         {
-            await ReapplyRuntimeAsync(owner, showConflictMessage: false).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(connectionId, owner, showConflictMessage: false).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -512,47 +585,38 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        var conflicts = PortConflictDetector.Detect(runnableGroups);
-
-        if (conflicts.Count > 0)
+        if (connection.UseManagedKey && !_managedKeyStore.HasKey(connection.Id))
         {
-            MessageBox.Show(
-                owner,
-                BuildConflictMessage(conflicts),
-                "Port conflict detected",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
+            ShowManagedKeyMissingMessage(connection, owner);
             RefreshUi();
             return;
         }
 
-        if (_runtimeSnapshot.ConnectionId is Guid activeConnectionId && activeConnectionId != connectionId)
-        {
-            var result = MessageBox.Show(
-                owner,
-                "Another connection is already active. Switch to the selected connection?",
-                "Switch connection",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
+        var conflicts = DetectConflicts(connection, runnableGroups);
 
-            if (result != DialogResult.Yes)
-            {
-                RefreshUi();
-                return;
-            }
+        if (conflicts.Count > 0)
+        {
+            ShowConflictMessage(owner, conflicts);
+            RefreshUi();
+            return;
         }
 
         _configuration.LastSelectedConnectionId = connectionId;
         ApplyGroupSelection(connection, runnableGroups.Select(static group => group.Id).ToHashSet());
         await PersistConfigurationAsync().ConfigureAwait(true);
-        await RunConnectionTransitionAsync(connectionId, () => _runtimeService.ActivateAsync(connection, runnableGroups)).ConfigureAwait(true);
+        await StartRuntimeAsync(connection, runnableGroups, owner).ConfigureAwait(true);
         RefreshUi();
     }
 
-    public async Task DeactivateConnectionAsync()
+    public async Task DeactivateConnectionAsync(Guid connectionId)
     {
-        var connectionId = _runtimeSnapshot.ConnectionId;
-        await RunConnectionTransitionAsync(connectionId, () => _runtimeService.DeactivateAsync()).ConfigureAwait(true);
+        await RunConnectionTransitionAsync(connectionId, () => _runtimeManager.DeactivateAsync(connectionId)).ConfigureAwait(true);
+        RefreshUi();
+    }
+
+    public async Task DisconnectAllAsync()
+    {
+        await _runtimeManager.DeactivateAllAsync().ConfigureAwait(true);
         RefreshUi();
     }
 
@@ -597,9 +661,9 @@ public sealed class TunnelApplicationContext : ApplicationContext
             ApplyGroupSelection(connection, new HashSet<Guid>());
             await PersistConfigurationAsync().ConfigureAwait(true);
 
-            if (_runtimeSnapshot.ConnectionId == connectionId)
+            if (IsConnectionRunning(connectionId))
             {
-                await DeactivateConnectionAsync().ConfigureAwait(true);
+                await DeactivateConnectionAsync(connectionId).ConfigureAwait(true);
             }
             else
             {
@@ -621,9 +685,9 @@ public sealed class TunnelApplicationContext : ApplicationContext
             ApplyGroupSelection(connection, new HashSet<Guid>());
             await PersistConfigurationAsync().ConfigureAwait(true);
 
-            if (_runtimeSnapshot.ConnectionId == connectionId)
+            if (IsConnectionRunning(connectionId))
             {
-                await DeactivateConnectionAsync().ConfigureAwait(true);
+                await DeactivateConnectionAsync(connectionId).ConfigureAwait(true);
             }
             else
             {
@@ -633,7 +697,8 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        var conflicts = PortConflictDetector.Detect(runnableGroups);
+        // The group being activated is not enabled yet, so evaluate the selection as it would be applied.
+        var conflicts = PortConflictDetector.Detect(AsEnabledGroups(runnableGroups));
 
         if (conflicts.Count > 0 && shouldBeActive)
         {
@@ -664,29 +729,40 @@ public sealed class TunnelApplicationContext : ApplicationContext
                     runnableGroups = selectedGroups
                         .Where(static currentGroup => currentGroup.Ports.Any(static currentPort => currentPort.IsEnabled))
                         .ToList();
-                    conflicts = PortConflictDetector.Detect(runnableGroups);
+                    conflicts = PortConflictDetector.Detect(AsEnabledGroups(runnableGroups));
                 }
             }
         }
 
         if (conflicts.Count > 0)
         {
-            MessageBox.Show(
-                owner,
-                BuildConflictMessage(conflicts),
-                "Port conflict detected",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
+            ShowConflictMessage(owner, conflicts);
             RefreshUi();
             return;
+        }
+
+        var isRunning = IsConnectionRunning(connectionId);
+
+        if (isRunning && shouldBeActive)
+        {
+            var externalConflicts = DetectConflicts(connection, AsEnabledGroups(runnableGroups))
+                .Where(static conflict => conflict.Kind != PortConflictKind.SameConnection)
+                .ToList();
+
+            if (externalConflicts.Count > 0)
+            {
+                ShowConflictMessage(owner, externalConflicts);
+                RefreshUi();
+                return;
+            }
         }
 
         ApplyGroupSelection(connection, runnableGroups.Select(static currentGroup => currentGroup.Id).ToHashSet());
         await PersistConfigurationAsync().ConfigureAwait(true);
 
-        if (_runtimeSnapshot.ConnectionId == connectionId)
+        if (isRunning)
         {
-            await RunConnectionTransitionAsync(connectionId, () => _runtimeService.ActivateAsync(connection, runnableGroups)).ConfigureAwait(true);
+            await StartRuntimeAsync(connection, runnableGroups, owner).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -713,20 +789,24 @@ public sealed class TunnelApplicationContext : ApplicationContext
             group.IsEnabled = false;
         }
 
+        var shouldReapply = IsRunningWithGroup(connectionId, groupId);
+
         if (shouldBeActive && group.IsEnabled)
         {
             var conflicts = PortConflictDetector.Detect(connection.Groups.Where(static currentGroup => currentGroup.IsEnabled));
+
+            if (conflicts.Count == 0 && shouldReapply)
+            {
+                conflicts = DetectConflicts(connection, GetRunnableGroups(connection.Groups))
+                    .Where(static conflict => conflict.Kind != PortConflictKind.SameConnection)
+                    .ToList();
+            }
 
             if (conflicts.Count > 0)
             {
                 port.IsEnabled = previousPortState;
                 group.IsEnabled = previousGroupState;
-                MessageBox.Show(
-                    owner,
-                    BuildConflictMessage(conflicts),
-                    "Port conflict detected",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                ShowConflictMessage(owner, conflicts);
                 RefreshUi();
                 return;
             }
@@ -734,9 +814,9 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
         await PersistConfigurationAsync().ConfigureAwait(true);
 
-        if (_runtimeSnapshot.ConnectionId == connectionId && _runtimeSnapshot.ActiveGroupIds.Contains(groupId))
+        if (shouldReapply)
         {
-            await ReapplyRuntimeAsync(owner, showConflictMessage: false).ConfigureAwait(true);
+            await ReapplyRuntimeAsync(connectionId, owner, showConflictMessage: false).ConfigureAwait(true);
         }
 
         RefreshUi();
@@ -785,7 +865,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        await _runtimeService.DeactivateAsync().ConfigureAwait(true);
+        await _runtimeManager.DeactivateAllAsync().ConfigureAwait(true);
 
         _configuration = await _configurationStore.ImportAsync(dialog.FileName).ConfigureAwait(true);
         NormalizeConfiguration();
@@ -798,7 +878,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
     public async Task ExitApplicationAsync()
     {
         _exitRequested = true;
-        await _runtimeService.DeactivateAsync().ConfigureAwait(true);
+        await _runtimeManager.DeactivateAllAsync().ConfigureAwait(true);
         _notifyIcon.Visible = false;
 
         if (_mainForm is not null && !_mainForm.IsDisposed)
@@ -820,7 +900,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _trayMenu.Dispose();
-        _runtimeService.Dispose();
+        _runtimeManager.Dispose();
         base.ExitThreadCore();
     }
 
@@ -830,9 +910,9 @@ public sealed class TunnelApplicationContext : ApplicationContext
         NormalizeConfiguration();
     }
 
-    private async Task ReapplyRuntimeAsync(IWin32Window? owner, bool showConflictMessage = true)
+    private async Task ReapplyRuntimeAsync(Guid connectionId, IWin32Window? owner, bool showConflictMessage = true)
     {
-        if (_runtimeSnapshot.ConnectionId is not Guid connectionId)
+        if (!IsConnectionRunning(connectionId))
         {
             return;
         }
@@ -841,7 +921,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
         if (connection is null)
         {
-            await RunConnectionTransitionAsync(connectionId, () => _runtimeService.DeactivateAsync()).ConfigureAwait(true);
+            await RunConnectionTransitionAsync(connectionId, () => _runtimeManager.DeactivateAsync(connectionId)).ConfigureAwait(true);
             return;
         }
 
@@ -849,22 +929,24 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
         if (runnableGroups.Count == 0)
         {
-            await RunConnectionTransitionAsync(connectionId, () => _runtimeService.DeactivateAsync()).ConfigureAwait(true);
+            await RunConnectionTransitionAsync(connectionId, () => _runtimeManager.DeactivateAsync(connectionId)).ConfigureAwait(true);
             return;
         }
 
-        var conflicts = PortConflictDetector.Detect(runnableGroups);
+        var conflicts = DetectConflicts(connection, runnableGroups);
 
         if (conflicts.Count > 0)
         {
-            await RunConnectionTransitionAsync(connectionId, () => _runtimeService.DeactivateAsync()).ConfigureAwait(true);
+            await RunConnectionTransitionAsync(connectionId, () => _runtimeManager.DeactivateAsync(connectionId)).ConfigureAwait(true);
 
             if (showConflictMessage)
             {
                 MessageBox.Show(
                     owner,
-                    "The active tunnel was stopped because the updated configuration created a port conflict. Review the active groups and ports, then activate the connection again.",
-                    "Active tunnel stopped",
+                    $"The tunnel for '{connection.Name}' was stopped because the updated configuration created a port conflict:"
+                        + Environment.NewLine + Environment.NewLine
+                        + PortConflictDetector.BuildMessage(conflicts),
+                    "Port conflict detected",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             }
@@ -872,7 +954,93 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        await RunConnectionTransitionAsync(connectionId, () => _runtimeService.ActivateAsync(connection, runnableGroups)).ConfigureAwait(true);
+        await StartRuntimeAsync(connection, runnableGroups, owner).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Starts (or restarts) the connection's session, resolving the managed key path when the connection uses one.
+    /// </summary>
+    private async Task StartRuntimeAsync(SshConnectionProfile connection, IReadOnlyList<TunnelGroup> runnableGroups, IWin32Window? owner)
+    {
+        string? managedIdentityFilePath = null;
+
+        if (connection.UseManagedKey)
+        {
+            if (!_managedKeyStore.HasKey(connection.Id))
+            {
+                if (HasRuntimeSession(connection.Id))
+                {
+                    await RunConnectionTransitionAsync(connection.Id, () => _runtimeManager.DeactivateAsync(connection.Id)).ConfigureAwait(true);
+                }
+
+                ShowManagedKeyMissingMessage(connection, owner);
+                return;
+            }
+
+            managedIdentityFilePath = _managedKeyStore.GetPrivateKeyPath(connection.Id);
+        }
+
+        await RunConnectionTransitionAsync(
+            connection.Id,
+            () => _runtimeManager.ActivateAsync(connection, runnableGroups, managedIdentityFilePath)).ConfigureAwait(true);
+    }
+
+    private IReadOnlyList<PortConflict> DetectConflicts(SshConnectionProfile connection, IEnumerable<TunnelGroup> runnableGroups)
+    {
+        return PortConflictDetector.Detect(
+            connection.Id,
+            runnableGroups,
+            _runtimeManager.GetActiveForwards(),
+            PortConflictDetector.CreateSystemPortProbe());
+    }
+
+    /// <summary>
+    /// For a running connection, blocks a change that would make its forwards collide with another connection
+    /// or another program. Returns true when the change must be reverted.
+    /// </summary>
+    private bool BlockOnExternalConflicts(SshConnectionProfile connection, IWin32Window? owner)
+    {
+        if (!IsConnectionRunning(connection.Id))
+        {
+            return false;
+        }
+
+        var externalConflicts = DetectConflicts(connection, GetRunnableGroups(connection.Groups))
+            .Where(static conflict => conflict.Kind != PortConflictKind.SameConnection)
+            .ToList();
+
+        if (externalConflicts.Count == 0)
+        {
+            return false;
+        }
+
+        ShowConflictMessage(owner, externalConflicts);
+        return true;
+    }
+
+    private bool IsRunningWithGroup(Guid connectionId, Guid groupId)
+    {
+        return IsConnectionRunning(connectionId) && _runtimeManager.GetSnapshot(connectionId).ActiveGroupIds.Contains(groupId);
+    }
+
+    private static void ShowConflictMessage(IWin32Window? owner, IEnumerable<PortConflict> conflicts)
+    {
+        MessageBox.Show(
+            owner,
+            PortConflictDetector.BuildMessage(conflicts),
+            "Port conflict detected",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+    }
+
+    private static void ShowManagedKeyMissingMessage(SshConnectionProfile connection, IWin32Window? owner)
+    {
+        MessageBox.Show(
+            owner,
+            $"The connection '{connection.Name}' is set to use a key generated by the app, but that key does not exist on this device. Edit the connection and generate a new key, then add the new public key to the server.",
+            "Managed key missing",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
     }
 
     private void NormalizeConfiguration()
@@ -1089,8 +1257,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        _transitionConnectionId = connectionId;
-        _transitionDepth++;
+        _transitionDepths[connectionId.Value] = _transitionDepths.GetValueOrDefault(connectionId.Value) + 1;
         RefreshUi();
     }
 
@@ -1101,26 +1268,24 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        if (_transitionDepth > 0)
+        if (_transitionDepths.TryGetValue(connectionId.Value, out var depth))
         {
-            _transitionDepth--;
-        }
-
-        if (_transitionDepth == 0 && _transitionConnectionId == connectionId)
-        {
-            _transitionConnectionId = null;
+            if (depth <= 1)
+            {
+                _transitionDepths.Remove(connectionId.Value);
+            }
+            else
+            {
+                _transitionDepths[connectionId.Value] = depth - 1;
+            }
         }
 
         RefreshUi();
     }
 
-    private void OnRuntimeStateChanged(object? sender, TunnelRuntimeSnapshot snapshot)
+    private void OnRuntimeStateChanged(object? sender, EventArgs eventArgs)
     {
-        _synchronizationContext.Post(_ =>
-        {
-            _runtimeSnapshot = snapshot;
-            RefreshUi();
-        }, null);
+        _synchronizationContext.Post(_ => RefreshUi(), null);
     }
 
     private void OnRuntimeLogsChanged(object? sender, EventArgs eventArgs)
@@ -1134,7 +1299,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
         if (_mainForm is not null && !_mainForm.IsDisposed)
         {
-            _mainForm.Render(_configuration, _runtimeSnapshot);
+            _mainForm.Render(_configuration, _runtimeManager.GetAllSnapshots());
         }
 
         RefreshLogViewer();
@@ -1147,7 +1312,7 @@ public sealed class TunnelApplicationContext : ApplicationContext
             return;
         }
 
-        _logViewerForm.Render(_runtimeService.GetRecentLogs(), _configuration.Settings.LogColumnWidths);
+        _logViewerForm.Render(_runtimeManager.GetRecentLogs(), _configuration.Settings.LogColumnWidths);
     }
 
     private void ApplyWindowSettingsToOpenForms()
@@ -1160,6 +1325,12 @@ public sealed class TunnelApplicationContext : ApplicationContext
 
     private void UpdateTrayMenu()
     {
+        var snapshots = _runtimeManager.GetAllSnapshots();
+        var runningConnections = _configuration.Connections
+            .Where(connection => snapshots.TryGetValue(connection.Id, out var snapshot) && TunnelRuntimeManager.IsRunning(snapshot))
+            .OrderBy(static connection => connection.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         _trayMenu.SuspendLayout();
         _trayMenu.Items.Clear();
 
@@ -1174,13 +1345,13 @@ public sealed class TunnelApplicationContext : ApplicationContext
                 var currentConnectionId = connection.Id;
                 var menuItem = new ToolStripMenuItem(connection.Name)
                 {
-                    Checked = _runtimeSnapshot.ConnectionId == currentConnectionId
+                    Checked = runningConnections.Contains(connection)
                 };
                 menuItem.Click += async (_, _) =>
                 {
-                    if (_runtimeSnapshot.ConnectionId == currentConnectionId)
+                    if (IsConnectionRunning(currentConnectionId))
                     {
-                        await DeactivateConnectionAsync().ConfigureAwait(true);
+                        await DeactivateConnectionAsync(currentConnectionId).ConfigureAwait(true);
                     }
                     else
                     {
@@ -1193,18 +1364,12 @@ public sealed class TunnelApplicationContext : ApplicationContext
             _trayMenu.Items.Add(connectionsMenuItem);
         }
 
-        var activeConnection = _runtimeSnapshot.ConnectionId is Guid activeConnectionId
-            ? FindConnection(activeConnectionId)
-            : null;
-
-        var groupsMenuItem = new ToolStripMenuItem("Active Groups")
+        foreach (var runningConnection in runningConnections)
         {
-            Enabled = activeConnection is not null
-        };
+            var currentConnectionId = runningConnection.Id;
+            var groupsMenuItem = new ToolStripMenuItem($"Groups – {runningConnection.Name}");
 
-        if (activeConnection is not null)
-        {
-            foreach (var group in activeConnection.Groups.OrderBy(static group => group.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (var group in runningConnection.Groups.OrderBy(static group => group.Name, StringComparer.OrdinalIgnoreCase))
             {
                 var currentGroupId = group.Id;
                 var menuItem = new ToolStripMenuItem(group.Name)
@@ -1214,25 +1379,34 @@ public sealed class TunnelApplicationContext : ApplicationContext
                 };
                 menuItem.CheckedChanged += async (_, _) =>
                 {
-                    await ToggleActiveGroupAsync(activeConnection.Id, currentGroupId, menuItem.Checked).ConfigureAwait(true);
+                    await ToggleActiveGroupAsync(currentConnectionId, currentGroupId, menuItem.Checked).ConfigureAwait(true);
                 };
                 groupsMenuItem.DropDownItems.Add(menuItem);
             }
+
+            _trayMenu.Items.Add(groupsMenuItem);
         }
 
-        _trayMenu.Items.Add(groupsMenuItem);
         _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add(new ToolStripMenuItem("Disconnect all", null, async (_, _) => await DisconnectAllAsync().ConfigureAwait(true))
+        {
+            Enabled = snapshots.Count > 0
+        });
         _trayMenu.Items.Add(new ToolStripMenuItem("Exit", null, async (_, _) => await ExitApplicationAsync().ConfigureAwait(true)));
         _trayMenu.ResumeLayout();
 
-        _notifyIcon.Icon = _runtimeSnapshot.IsAwaitingAuthentication || _runtimeSnapshot.IsFaulted
+        _notifyIcon.Icon = snapshots.Values.Any(static snapshot => snapshot.IsAwaitingAuthentication || snapshot.IsFaulted)
             ? AppIconFactory.AttentionTrayIcon
-            : _runtimeSnapshot.IsActive
+            : snapshots.Values.Any(static snapshot => snapshot.IsActive)
                 ? AppIconFactory.ActiveTrayIcon
                 : AppIconFactory.InactiveTrayIcon;
-        var tooltip = _runtimeSnapshot.IsActive || _runtimeSnapshot.IsConnecting || _runtimeSnapshot.IsFaulted
-            ? $"Simple Tunnel SSH - {_runtimeSnapshot.StatusText}"
-            : "Simple Tunnel SSH";
+
+        var runningCount = snapshots.Values.Count(TunnelRuntimeManager.IsRunning);
+        var tooltip = snapshots.Count == 1
+            ? $"Simple Tunnel SSH - {snapshots.Values.First().StatusText}"
+            : runningCount > 0
+                ? $"Simple Tunnel SSH - {runningCount} active tunnel{(runningCount == 1 ? string.Empty : "s")}"
+                : "Simple Tunnel SSH";
         _notifyIcon.Text = tooltip.Length > 63 ? tooltip[..63] : tooltip;
     }
 
@@ -1254,18 +1428,31 @@ public sealed class TunnelApplicationContext : ApplicationContext
         }
     }
 
+    private static List<TunnelGroup> AsEnabledGroups(IEnumerable<TunnelGroup> groups)
+    {
+        return groups
+            .Select(static group =>
+            {
+                var groupCopy = group.DeepClone();
+                groupCopy.IsEnabled = true;
+                return groupCopy;
+            })
+            .ToList();
+    }
+
+    private static void CopyPortValues(TunnelPort source, TunnelPort target)
+    {
+        target.Description = source.Description;
+        target.IsEnabled = source.IsEnabled;
+        target.LocalPort = source.LocalPort;
+        target.RemoteHost = source.RemoteHost;
+        target.RemotePort = source.RemotePort;
+    }
+
     private static List<TunnelGroup> GetRunnableGroups(IEnumerable<TunnelGroup> groups)
     {
         return groups
             .Where(static group => group.IsEnabled && group.Ports.Any(static port => port.IsEnabled))
             .ToList();
-    }
-
-    private static string BuildConflictMessage(IEnumerable<PortConflict> conflicts)
-    {
-        return string.Join(
-            Environment.NewLine,
-            conflicts.Select(conflict =>
-                $"Local port {conflict.LocalPort} is shared by '{conflict.FirstGroupName}' and '{conflict.SecondGroupName}'."));
     }
 }

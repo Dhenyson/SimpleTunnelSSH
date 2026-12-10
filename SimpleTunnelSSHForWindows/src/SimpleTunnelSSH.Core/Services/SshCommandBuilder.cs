@@ -7,9 +7,14 @@ namespace SimpleTunnelSSH.Core.Services;
 
 public static class SshCommandBuilder
 {
+    /// <param name="managedIdentityFilePath">
+    /// Path of the app-managed private key; used (with IdentitiesOnly=yes) instead of
+    /// <see cref="SshConnectionProfile.IdentityFilePath"/> when <see cref="SshConnectionProfile.UseManagedKey"/> is true.
+    /// </param>
     public static IReadOnlyList<string> BuildArguments(
         SshConnectionProfile connection,
-        IEnumerable<TunnelGroup> groups)
+        IEnumerable<TunnelGroup> groups,
+        string? managedIdentityFilePath = null)
     {
         var arguments = new List<string>
         {
@@ -38,10 +43,22 @@ public static class SshCommandBuilder
             "-o", "TCPKeepAlive=yes",
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
             "-o", "LogLevel=DEBUG1"
         ]);
 
-        if (!string.IsNullOrWhiteSpace(connection.IdentityFilePath))
+        if (connection.UseManagedKey)
+        {
+            if (!string.IsNullOrWhiteSpace(managedIdentityFilePath))
+            {
+                arguments.Add("-i");
+                arguments.Add(managedIdentityFilePath);
+                arguments.Add("-o");
+                arguments.Add("IdentitiesOnly=yes");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(connection.IdentityFilePath))
         {
             arguments.Add("-i");
             arguments.Add(connection.IdentityFilePath);
@@ -54,7 +71,8 @@ public static class SshCommandBuilder
     public static ProcessStartInfo BuildStartInfo(
         string sshExecutablePath,
         SshConnectionProfile connection,
-        IEnumerable<TunnelGroup> groups)
+        IEnumerable<TunnelGroup> groups,
+        string? managedIdentityFilePath = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -65,7 +83,7 @@ public static class SshCommandBuilder
             RedirectStandardError = true
         };
 
-        foreach (var argument in BuildArguments(connection, groups))
+        foreach (var argument in BuildArguments(connection, groups, managedIdentityFilePath))
         {
             startInfo.ArgumentList.Add(argument);
         }

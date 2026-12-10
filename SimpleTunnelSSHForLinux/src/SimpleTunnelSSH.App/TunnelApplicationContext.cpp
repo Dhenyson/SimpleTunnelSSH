@@ -5,6 +5,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QFileDialog>
 #include <QMessageBox>
@@ -32,11 +33,10 @@ TunnelApplicationContext::TunnelApplicationContext(QApplication& application, QO
     : QObject(parent)
     , _application(application)
     , _configurationStore(SimpleTunnelSSH::Core::Infrastructure::AppPaths::getConfigurationFilePath())
-    , _runtimeService(this)
-    , _runtimeSnapshot(TunnelRuntimeSnapshot::idle())
+    , _runtimeManager(this)
 {
-    connect(&_runtimeService, &TunnelRuntimeService::stateChanged, this, &TunnelApplicationContext::onRuntimeStateChanged);
-    connect(&_runtimeService, &TunnelRuntimeService::logsChanged, this, &TunnelApplicationContext::onRuntimeLogsChanged);
+    connect(&_runtimeManager, &TunnelRuntimeManager::stateChanged, this, &TunnelApplicationContext::onRuntimeStateChanged);
+    connect(&_runtimeManager, &TunnelRuntimeManager::logsChanged, this, &TunnelApplicationContext::onRuntimeLogsChanged);
 
     AppTheme::applyMenu(&_trayMenu);
 
@@ -67,7 +67,7 @@ TunnelApplicationContext::TunnelApplicationContext(QApplication& application, QO
 TunnelApplicationContext::~TunnelApplicationContext()
 {
     _notifyIcon.hide();
-    _runtimeService.deactivate();
+    _runtimeManager.deactivateAll();
 }
 
 QList<QUuid> TunnelApplicationContext::getDraftSelection(const QUuid& connectionId) const
@@ -93,8 +93,19 @@ QList<QUuid> TunnelApplicationContext::getDraftSelection(const QUuid& connection
 
 bool TunnelApplicationContext::isConnectionTransitioning(const QUuid& connectionId) const
 {
-    return (_transitionDepth > 0 && _transitionConnectionId == connectionId)
-        || (_runtimeSnapshot.isConnecting && !_runtimeSnapshot.isAwaitingAuthentication && _runtimeSnapshot.connectionId == connectionId);
+    if (_transitionDepths.value(connectionId, 0) > 0)
+    {
+        return true;
+    }
+
+    const auto snapshot = _runtimeManager.snapshot(connectionId);
+    return snapshot.isConnecting && !snapshot.isAwaitingAuthentication;
+}
+
+bool TunnelApplicationContext::hasManagedKey(const QUuid& connectionId) const
+{
+    const auto* connection = findConnection(connectionId);
+    return connection != nullptr && connection->useManagedKey && _keyStore.hasKey(connectionId);
 }
 
 void TunnelApplicationContext::setLastSelectedConnection(const QUuid& connectionId)
@@ -111,7 +122,7 @@ void TunnelApplicationContext::showMainWindow()
         connect(_mainForm, &QObject::destroyed, this, [this]() { _mainForm = nullptr; });
     }
 
-    _mainForm->render(_configuration, _runtimeSnapshot);
+    _mainForm->render(_configuration, _runtimeManager.snapshots());
     _mainForm->show();
     _mainForm->raise();
     _mainForm->activateWindow();
@@ -126,7 +137,7 @@ void TunnelApplicationContext::showLogViewer()
         connect(_logViewerForm, &QObject::destroyed, this, [this]() { _logViewerForm = nullptr; });
     }
 
-    _logViewerForm->render(_runtimeService.recentLogs(), _configuration.settings.logColumnWidths);
+    _logViewerForm->render(_runtimeManager.recentLogs(), _configuration.settings.logColumnWidths);
     _logViewerForm->show();
     _logViewerForm->raise();
     _logViewerForm->activateWindow();
@@ -219,17 +230,17 @@ void TunnelApplicationContext::saveLogColumnWidths(const QList<int>& widths)
 
 void TunnelApplicationContext::clearRuntimeLogs()
 {
-    _runtimeService.clearLogs();
+    _runtimeManager.clearLogs();
 }
 
 QString TunnelApplicationContext::getRuntimeLogsText() const
 {
-    return _runtimeService.recentLogsText();
+    return _runtimeManager.recentLogsText();
 }
 
 void TunnelApplicationContext::addConnection(QWidget* owner)
 {
-    const auto connection = ConnectionEditorForm::showDialog(owner, nullptr);
+    const auto connection = ConnectionEditorForm::showDialog(owner, nullptr, _keyStore);
 
     if (!connection.has_value())
     {
@@ -256,7 +267,7 @@ void TunnelApplicationContext::editConnection(const QUuid& connectionId, QWidget
         return;
     }
 
-    const auto editedConnection = ConnectionEditorForm::showDialog(owner, connection);
+    const auto editedConnection = ConnectionEditorForm::showDialog(owner, connection, _keyStore);
 
     if (!editedConnection.has_value())
     {
@@ -270,9 +281,9 @@ void TunnelApplicationContext::editConnection(const QUuid& connectionId, QWidget
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == editedConnection->id)
+    if (_runtimeManager.isSessionDesired(editedConnection->id))
     {
-        reapplyRuntime(owner);
+        reapplyRuntime(editedConnection->id, owner);
     }
 
     refreshUi();
@@ -297,9 +308,9 @@ void TunnelApplicationContext::deleteConnection(const QUuid& connectionId, QWidg
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == connectionId)
+    if (_runtimeManager.hasSession(connectionId))
     {
-        runConnectionTransition(connectionId, [this]() { _runtimeService.deactivate(); });
+        runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
     }
 
     for (int index = 0; index < _configuration.connections.size(); ++index)
@@ -321,6 +332,7 @@ void TunnelApplicationContext::deleteConnection(const QUuid& connectionId, QWidg
         return;
     }
 
+    _keyStore.remove(connectionId);
     refreshUi();
 }
 
@@ -409,7 +421,7 @@ void TunnelApplicationContext::deleteGroup(const QUuid& connectionId, const QUui
         return;
     }
 
-    const auto shouldReapply = _runtimeSnapshot.connectionId == connection->id && group->isEnabled;
+    const auto shouldReapply = _runtimeManager.isSessionDesired(connection->id) && group->isEnabled;
 
     for (int index = 0; index < connection->groups.size(); ++index)
     {
@@ -427,7 +439,7 @@ void TunnelApplicationContext::deleteGroup(const QUuid& connectionId, const QUui
 
     if (shouldReapply)
     {
-        reapplyRuntime(owner, false);
+        reapplyRuntime(connectionId, owner);
     }
 
     refreshUi();
@@ -449,6 +461,21 @@ void TunnelApplicationContext::addPort(const QUuid& connectionId, const QUuid& g
         return;
     }
 
+    auto candidateConnection = findConnection(connectionId)->deepClone();
+
+    for (auto& candidateGroup : candidateConnection.groups)
+    {
+        if (candidateGroup.id == groupId)
+        {
+            candidateGroup.ports.append(port.value());
+        }
+    }
+
+    if (!ensureNoConflictsForRunningConnection(candidateConnection, owner))
+    {
+        return;
+    }
+
     group->ports.append(port.value());
 
     if (!persistConfiguration(owner))
@@ -456,9 +483,9 @@ void TunnelApplicationContext::addPort(const QUuid& connectionId, const QUuid& g
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == connectionId && group->isEnabled)
+    if (_runtimeManager.isSessionDesired(connectionId) && group->isEnabled)
     {
-        reapplyRuntime(owner);
+        reapplyRuntime(connectionId, owner);
     }
 
     refreshUi();
@@ -496,6 +523,29 @@ void TunnelApplicationContext::editPort(const QUuid& connectionId, const QUuid& 
         return;
     }
 
+    auto candidateConnection = findConnection(connectionId)->deepClone();
+
+    for (auto& candidateGroup : candidateConnection.groups)
+    {
+        if (candidateGroup.id != groupId)
+        {
+            continue;
+        }
+
+        for (auto& candidatePort : candidateGroup.ports)
+        {
+            if (candidatePort.id == portId)
+            {
+                candidatePort = editedPort.value();
+            }
+        }
+    }
+
+    if (!ensureNoConflictsForRunningConnection(candidateConnection, owner))
+    {
+        return;
+    }
+
     *currentPort = editedPort.value();
 
     bool hasEnabledPort = false;
@@ -519,9 +569,9 @@ void TunnelApplicationContext::editPort(const QUuid& connectionId, const QUuid& 
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == connectionId && group->isEnabled)
+    if (_runtimeManager.isSessionDesired(connectionId) && group->isEnabled)
     {
-        reapplyRuntime(owner);
+        reapplyRuntime(connectionId, owner);
     }
 
     refreshUi();
@@ -562,7 +612,7 @@ void TunnelApplicationContext::deletePort(const QUuid& connectionId, const QUuid
         return;
     }
 
-    const auto shouldReapply = _runtimeSnapshot.connectionId == connectionId && _runtimeSnapshot.activeGroupIds.contains(groupId);
+    const auto shouldReapply = _runtimeManager.isSessionDesired(connectionId) && _runtimeManager.snapshot(connectionId).activeGroupIds.contains(groupId);
 
     for (int index = 0; index < group->ports.size(); ++index)
     {
@@ -596,7 +646,7 @@ void TunnelApplicationContext::deletePort(const QUuid& connectionId, const QUuid
 
     if (shouldReapply)
     {
-        reapplyRuntime(owner, false);
+        reapplyRuntime(connectionId, owner);
     }
 
     refreshUi();
@@ -638,27 +688,21 @@ void TunnelApplicationContext::activateConnection(const QUuid& connectionId, con
         return;
     }
 
-    const auto conflicts = PortConflictDetector::detect(runnableGroups);
+    const auto conflicts = detectActivationConflicts(connectionId, runnableGroups);
 
     if (!conflicts.isEmpty())
     {
-        QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), buildConflictMessage(conflicts));
+        QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), PortConflictDetector::buildMessage(conflicts));
         refreshUi();
         return;
     }
 
-    if (!_runtimeSnapshot.connectionId.isNull() && _runtimeSnapshot.connectionId != connectionId)
-    {
-        const auto result = QMessageBox::question(
-            owner,
-            QStringLiteral("Switch connection"),
-            QStringLiteral("Another connection is already active. Switch to the selected connection?"));
+    const auto runtimeConnection = prepareRuntimeConnection(*connection, owner);
 
-        if (result != QMessageBox::Yes)
-        {
-            refreshUi();
-            return;
-        }
+    if (!runtimeConnection.has_value())
+    {
+        refreshUi();
+        return;
     }
 
     _configuration.lastSelectedConnectionId = connectionId;
@@ -676,17 +720,51 @@ void TunnelApplicationContext::activateConnection(const QUuid& connectionId, con
         return;
     }
 
-    runConnectionTransition(connectionId, [this, connectionCopy = connection->deepClone(), runnableGroups]() {
-        _runtimeService.activate(connectionCopy, runnableGroups);
+    runConnectionTransition(connectionId, [this, connectionCopy = runtimeConnection.value(), runnableGroups]() {
+        _runtimeManager.activate(connectionCopy, runnableGroups);
     });
     refreshUi();
 }
 
-void TunnelApplicationContext::deactivateConnection()
+void TunnelApplicationContext::deactivateConnection(const QUuid& connectionId)
 {
-    const auto connectionId = _runtimeSnapshot.connectionId;
-    runConnectionTransition(connectionId, [this]() { _runtimeService.deactivate(); });
+    if (connectionId.isNull())
+    {
+        return;
+    }
+
+    runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
     refreshUi();
+}
+
+void TunnelApplicationContext::deactivateAllConnections()
+{
+    _runtimeManager.deactivateAll();
+    refreshUi();
+}
+
+void TunnelApplicationContext::copyPublicKey(const QUuid& connectionId, QWidget* owner)
+{
+    if (!hasManagedKey(connectionId))
+    {
+        QMessageBox::information(owner, QStringLiteral("Copy public key"), QStringLiteral("This connection does not use a key generated by the app."));
+        return;
+    }
+
+    QGuiApplication::clipboard()->setText(_keyStore.readPublicKey(connectionId));
+    showStatusMessage(QStringLiteral("Public key copied to clipboard"));
+}
+
+void TunnelApplicationContext::copyServerSetupCommand(const QUuid& connectionId, QWidget* owner)
+{
+    if (!hasManagedKey(connectionId))
+    {
+        QMessageBox::information(owner, QStringLiteral("Copy server setup command"), QStringLiteral("This connection does not use a key generated by the app."));
+        return;
+    }
+
+    QGuiApplication::clipboard()->setText(ManagedKeyStore::buildServerSetupCommand(_keyStore.readPublicKey(connectionId)));
+    showStatusMessage(QStringLiteral("Server setup command copied to clipboard"));
 }
 
 void TunnelApplicationContext::toggleActiveGroup(const QUuid& connectionId, const QUuid& groupId, bool shouldBeActive, QWidget* owner)
@@ -751,9 +829,9 @@ void TunnelApplicationContext::toggleActiveGroup(const QUuid& connectionId, cons
             return;
         }
 
-        if (_runtimeSnapshot.connectionId == connectionId)
+        if (_runtimeManager.hasSession(connectionId))
         {
-            deactivateConnection();
+            deactivateConnection(connectionId);
         }
         else
         {
@@ -791,9 +869,9 @@ void TunnelApplicationContext::toggleActiveGroup(const QUuid& connectionId, cons
             return;
         }
 
-        if (_runtimeSnapshot.connectionId == connectionId)
+        if (_runtimeManager.hasSession(connectionId))
         {
-            deactivateConnection();
+            deactivateConnection(connectionId);
         }
         else
         {
@@ -854,9 +932,21 @@ void TunnelApplicationContext::toggleActiveGroup(const QUuid& connectionId, cons
 
     if (!conflicts.isEmpty())
     {
-        QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), buildConflictMessage(conflicts));
+        QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), PortConflictDetector::buildMessage(conflicts));
         refreshUi();
         return;
+    }
+
+    if (_runtimeManager.isSessionDesired(connectionId))
+    {
+        const auto runtimeConflicts = detectActivationConflicts(connectionId, runnableGroups);
+
+        if (!runtimeConflicts.isEmpty())
+        {
+            QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), PortConflictDetector::buildMessage(runtimeConflicts));
+            refreshUi();
+            return;
+        }
     }
 
     QSet<QUuid> runnableGroupIds;
@@ -873,11 +963,20 @@ void TunnelApplicationContext::toggleActiveGroup(const QUuid& connectionId, cons
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == connectionId)
+    if (_runtimeManager.isSessionDesired(connectionId))
     {
-        runConnectionTransition(connectionId, [this, connectionCopy = connection->deepClone(), runnableGroups]() {
-            _runtimeService.activate(connectionCopy, runnableGroups);
-        });
+        const auto runtimeConnection = prepareRuntimeConnection(*connection, owner);
+
+        if (!runtimeConnection.has_value())
+        {
+            runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
+        }
+        else
+        {
+            runConnectionTransition(connectionId, [this, connectionCopy = runtimeConnection.value(), runnableGroups]() {
+                _runtimeManager.activate(connectionCopy, runnableGroups);
+            });
+        }
     }
 
     refreshUi();
@@ -941,13 +1040,15 @@ void TunnelApplicationContext::toggleActivePort(const QUuid& connectionId, const
             }
         }
 
-        const auto conflicts = PortConflictDetector::detect(enabledGroups);
+        const auto conflicts = _runtimeManager.isSessionDesired(connectionId)
+            ? detectActivationConflicts(connectionId, getRunnableGroups(enabledGroups))
+            : PortConflictDetector::detect(enabledGroups);
 
         if (!conflicts.isEmpty())
         {
             port->isEnabled = previousPortState;
             group->isEnabled = previousGroupState;
-            QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), buildConflictMessage(conflicts));
+            QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), PortConflictDetector::buildMessage(conflicts));
             refreshUi();
             return;
         }
@@ -958,9 +1059,9 @@ void TunnelApplicationContext::toggleActivePort(const QUuid& connectionId, const
         return;
     }
 
-    if (_runtimeSnapshot.connectionId == connectionId && _runtimeSnapshot.activeGroupIds.contains(groupId))
+    if (_runtimeManager.isSessionDesired(connectionId) && _runtimeManager.snapshot(connectionId).activeGroupIds.contains(groupId))
     {
-        reapplyRuntime(owner, false);
+        reapplyRuntime(connectionId, owner);
     }
 
     refreshUi();
@@ -1012,7 +1113,7 @@ void TunnelApplicationContext::importConfiguration(QWidget* owner)
         return;
     }
 
-    _runtimeService.deactivate();
+    _runtimeManager.deactivateAll();
 
     try
     {
@@ -1044,7 +1145,7 @@ void TunnelApplicationContext::exitApplication()
     }
 
     _exitRequested = true;
-    _runtimeService.deactivate();
+    _runtimeManager.deactivateAll();
     _notifyIcon.hide();
 
     if (_logViewerForm != nullptr)
@@ -1060,9 +1161,8 @@ void TunnelApplicationContext::exitApplication()
     _application.quit();
 }
 
-void TunnelApplicationContext::onRuntimeStateChanged(const TunnelRuntimeSnapshot& snapshot)
+void TunnelApplicationContext::onRuntimeStateChanged()
 {
-    _runtimeSnapshot = snapshot;
     refreshUi();
 }
 
@@ -1100,18 +1200,18 @@ bool TunnelApplicationContext::persistConfiguration(QWidget* owner)
     }
 }
 
-void TunnelApplicationContext::reapplyRuntime(QWidget* owner, bool showConflictMessage)
+void TunnelApplicationContext::reapplyRuntime(const QUuid& connectionId, QWidget* owner)
 {
-    if (_runtimeSnapshot.connectionId.isNull())
+    if (!_runtimeManager.isSessionDesired(connectionId))
     {
         return;
     }
 
-    auto* connection = findConnection(_runtimeSnapshot.connectionId);
+    auto* connection = findConnection(connectionId);
 
     if (connection == nullptr)
     {
-        runConnectionTransition(_runtimeSnapshot.connectionId, [this]() { _runtimeService.deactivate(); });
+        runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
         return;
     }
 
@@ -1129,30 +1229,101 @@ void TunnelApplicationContext::reapplyRuntime(QWidget* owner, bool showConflictM
 
     if (runnableGroups.isEmpty())
     {
-        runConnectionTransition(connection->id, [this]() { _runtimeService.deactivate(); });
+        runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
         return;
     }
 
-    const auto conflicts = PortConflictDetector::detect(runnableGroups);
+    const auto conflicts = detectActivationConflicts(connectionId, runnableGroups);
 
     if (!conflicts.isEmpty())
     {
-        runConnectionTransition(connection->id, [this]() { _runtimeService.deactivate(); });
-
-        if (showConflictMessage)
-        {
-            QMessageBox::warning(
-                owner,
-                QStringLiteral("Active tunnel stopped"),
-                QStringLiteral("The active tunnel was stopped because the updated configuration created a port conflict. Review the active groups and ports, then activate the connection again."));
-        }
-
+        runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
+        QMessageBox::warning(
+            owner,
+            QStringLiteral("Active tunnel stopped"),
+            QStringLiteral("The tunnel for '%1' was stopped because the updated configuration created a port conflict:\n\n%2")
+                .arg(connection->name, PortConflictDetector::buildMessage(conflicts)));
         return;
     }
 
-    runConnectionTransition(connection->id, [this, connectionCopy = connection->deepClone(), runnableGroups]() {
-        _runtimeService.activate(connectionCopy, runnableGroups);
+    const auto runtimeConnection = prepareRuntimeConnection(*connection, owner);
+
+    if (!runtimeConnection.has_value())
+    {
+        runConnectionTransition(connectionId, [this, connectionId]() { _runtimeManager.deactivate(connectionId); });
+        return;
+    }
+
+    runConnectionTransition(connectionId, [this, connectionCopy = runtimeConnection.value(), runnableGroups]() {
+        _runtimeManager.activate(connectionCopy, runnableGroups);
     });
+}
+
+QList<PortConflict> TunnelApplicationContext::detectActivationConflicts(
+    const QUuid& connectionId,
+    const QList<TunnelGroup>& runnableGroups) const
+{
+    return PortConflictDetector::detectForActivation(
+        connectionId,
+        runnableGroups,
+        _runtimeManager.activeForwards(),
+        &PortConflictDetector::isLocalPortAvailable);
+}
+
+bool TunnelApplicationContext::ensureNoConflictsForRunningConnection(const SshConnectionProfile& candidateConnection, QWidget* owner) const
+{
+    if (!_runtimeManager.isSessionDesired(candidateConnection.id))
+    {
+        return true;
+    }
+
+    const auto conflicts = detectActivationConflicts(candidateConnection.id, getRunnableGroups(candidateConnection.groups));
+
+    if (conflicts.isEmpty())
+    {
+        return true;
+    }
+
+    QMessageBox::warning(owner, QStringLiteral("Port conflict detected"), PortConflictDetector::buildMessage(conflicts));
+    return false;
+}
+
+std::optional<SshConnectionProfile> TunnelApplicationContext::prepareRuntimeConnection(const SshConnectionProfile& connection, QWidget* owner) const
+{
+    auto runtimeConnection = connection.deepClone();
+
+    if (!connection.useManagedKey)
+    {
+        return runtimeConnection;
+    }
+
+    if (!_keyStore.hasKey(connection.id))
+    {
+        QMessageBox::warning(
+            owner,
+            QStringLiteral("Managed key missing"),
+            QStringLiteral("The connection '%1' is set to use a key generated by the app, but that key does not exist on this device. "
+                           "Edit the connection and generate a new key, then add the new public key to the server.")
+                .arg(connection.name));
+        return std::nullopt;
+    }
+
+    runtimeConnection.identityFilePath = _keyStore.privateKeyPath(connection.id);
+    return runtimeConnection;
+}
+
+void TunnelApplicationContext::showStatusMessage(const QString& message)
+{
+    if (_mainForm != nullptr && _mainForm->isVisible())
+    {
+        _mainForm->showStatusMessage(message);
+        return;
+    }
+
+    if (QSystemTrayIcon::isSystemTrayAvailable())
+    {
+        _notifyIcon.showMessage(QStringLiteral("Simple Tunnel SSH"), message, QSystemTrayIcon::Information, 2000);
+    }
 }
 
 void TunnelApplicationContext::normalizeConfiguration()
@@ -1394,8 +1565,7 @@ void TunnelApplicationContext::beginConnectionTransition(const QUuid& connection
         return;
     }
 
-    _transitionConnectionId = connectionId;
-    ++_transitionDepth;
+    _transitionDepths[connectionId] = _transitionDepths.value(connectionId, 0) + 1;
     refreshUi();
 }
 
@@ -1406,14 +1576,15 @@ void TunnelApplicationContext::endConnectionTransition(const QUuid& connectionId
         return;
     }
 
-    if (_transitionDepth > 0)
-    {
-        --_transitionDepth;
-    }
+    const auto depth = _transitionDepths.value(connectionId, 0) - 1;
 
-    if (_transitionDepth == 0 && _transitionConnectionId == connectionId)
+    if (depth <= 0)
     {
-        _transitionConnectionId = QUuid {};
+        _transitionDepths.remove(connectionId);
+    }
+    else
+    {
+        _transitionDepths[connectionId] = depth;
     }
 
     refreshUi();
@@ -1425,7 +1596,7 @@ void TunnelApplicationContext::refreshUi()
 
     if (_mainForm != nullptr)
     {
-        _mainForm->render(_configuration, _runtimeSnapshot);
+        _mainForm->render(_configuration, _runtimeManager.snapshots());
     }
 
     refreshLogViewer();
@@ -1438,7 +1609,7 @@ void TunnelApplicationContext::refreshLogViewer()
         return;
     }
 
-    _logViewerForm->render(_runtimeService.recentLogs(), _configuration.settings.logColumnWidths);
+    _logViewerForm->render(_runtimeManager.recentLogs(), _configuration.settings.logColumnWidths);
 }
 
 void TunnelApplicationContext::applyWindowSettingsToOpenForms()
@@ -1454,25 +1625,25 @@ void TunnelApplicationContext::updateTrayMenu()
     _trayMenu.clear();
     _trayMenu.addAction(QStringLiteral("Open"), this, &TunnelApplicationContext::showMainWindow);
 
-    if (!_configuration.connections.isEmpty())
+    auto connections = _configuration.connections;
+    std::sort(connections.begin(), connections.end(), [](const auto& left, const auto& right) {
+        return QString::compare(left.name, right.name, Qt::CaseInsensitive) < 0;
+    });
+
+    if (!connections.isEmpty())
     {
         auto* connectionsMenu = _trayMenu.addMenu(QStringLiteral("Connections"));
         AppTheme::applyMenu(connectionsMenu);
-
-        auto connections = _configuration.connections;
-        std::sort(connections.begin(), connections.end(), [](const auto& left, const auto& right) {
-            return QString::compare(left.name, right.name, Qt::CaseInsensitive) < 0;
-        });
 
         for (const auto& connection : connections)
         {
             auto* action = connectionsMenu->addAction(connection.name);
             action->setCheckable(true);
-            action->setChecked(_runtimeSnapshot.connectionId == connection.id);
+            action->setChecked(_runtimeManager.isSessionDesired(connection.id));
             connect(action, &QAction::triggered, this, [this, connectionId = connection.id]() {
-                if (_runtimeSnapshot.connectionId == connectionId)
+                if (_runtimeManager.isSessionDesired(connectionId))
                 {
-                    deactivateConnection();
+                    deactivateConnection(connectionId);
                 }
                 else
                 {
@@ -1482,43 +1653,80 @@ void TunnelApplicationContext::updateTrayMenu()
         }
     }
 
-    const auto* activeConnection = _runtimeSnapshot.connectionId.isNull() ? nullptr : findConnection(_runtimeSnapshot.connectionId);
     auto* groupsMenu = _trayMenu.addMenu(QStringLiteral("Active Groups"));
     AppTheme::applyMenu(groupsMenu);
-    groupsMenu->setEnabled(activeConnection != nullptr);
+    auto hasRunningConnection = false;
 
-    if (activeConnection != nullptr)
+    for (const auto& connection : connections)
     {
-        auto groups = activeConnection->groups;
+        if (!_runtimeManager.isSessionDesired(connection.id))
+        {
+            continue;
+        }
+
+        hasRunningConnection = true;
+        auto* connectionGroupsMenu = groupsMenu->addMenu(QStringLiteral("Groups – %1").arg(connection.name));
+        AppTheme::applyMenu(connectionGroupsMenu);
+
+        auto groups = connection.groups;
         std::sort(groups.begin(), groups.end(), [](const auto& left, const auto& right) {
             return QString::compare(left.name, right.name, Qt::CaseInsensitive) < 0;
         });
 
         for (const auto& group : groups)
         {
-            auto* action = groupsMenu->addAction(group.name);
+            auto* action = connectionGroupsMenu->addAction(group.name);
             action->setCheckable(true);
             action->setChecked(group.isEnabled);
-            connect(action, &QAction::triggered, this, [this, connectionId = activeConnection->id, groupId = group.id](bool checked) {
+            connect(action, &QAction::triggered, this, [this, connectionId = connection.id, groupId = group.id](bool checked) {
                 toggleActiveGroup(connectionId, groupId, checked, _mainForm);
             });
         }
     }
+
+    groupsMenu->setEnabled(hasRunningConnection);
+
+    auto* disconnectAllAction = _trayMenu.addAction(QStringLiteral("Disconnect all"), this, &TunnelApplicationContext::deactivateAllConnections);
+    disconnectAllAction->setEnabled(!_runtimeManager.sessionConnectionIds().isEmpty());
 
     _trayMenu.addSeparator();
     _trayMenu.addAction(QStringLiteral("Exit"), this, &TunnelApplicationContext::exitApplication);
 
     if (QSystemTrayIcon::isSystemTrayAvailable())
     {
-        _notifyIcon.setIcon(_runtimeSnapshot.isAwaitingAuthentication || _runtimeSnapshot.isFaulted
+        const auto snapshots = _runtimeManager.snapshots();
+        auto needsAttention = false;
+        auto anyConnected = false;
+        QStringList runningStatuses;
+
+        for (const auto& snapshot : snapshots)
+        {
+            needsAttention = needsAttention || snapshot.isAwaitingAuthentication || snapshot.isFaulted;
+            anyConnected = anyConnected || snapshot.isActive;
+
+            if (snapshot.isActive || snapshot.isConnecting || snapshot.isFaulted)
+            {
+                runningStatuses.append(snapshot.statusText);
+            }
+        }
+
+        _notifyIcon.setIcon(needsAttention
                 ? AppIconFactory::attentionTrayIcon()
-                : _runtimeSnapshot.isActive
+                : anyConnected
                     ? AppIconFactory::activeTrayIcon()
                     : AppIconFactory::inactiveTrayIcon());
 
-        const auto tooltip = (_runtimeSnapshot.isActive || _runtimeSnapshot.isConnecting || _runtimeSnapshot.isFaulted)
-            ? QStringLiteral("Simple Tunnel SSH - %1").arg(_runtimeSnapshot.statusText)
-            : QStringLiteral("Simple Tunnel SSH");
+        QString tooltip = QStringLiteral("Simple Tunnel SSH");
+
+        if (runningStatuses.size() == 1)
+        {
+            tooltip = QStringLiteral("Simple Tunnel SSH - %1").arg(runningStatuses.first());
+        }
+        else if (runningStatuses.size() > 1)
+        {
+            tooltip = QStringLiteral("Simple Tunnel SSH - %1 active tunnels").arg(_runtimeManager.desiredSessionCount());
+        }
+
         _notifyIcon.setToolTip(tooltip.left(63));
     }
 }
@@ -1626,21 +1834,6 @@ QList<TunnelGroup> TunnelApplicationContext::getRunnableGroups(const QList<Tunne
     }
 
     return runnableGroups;
-}
-
-QString TunnelApplicationContext::buildConflictMessage(const QList<PortConflict>& conflicts)
-{
-    QStringList lines;
-
-    for (const auto& conflict : conflicts)
-    {
-        lines.append(QStringLiteral("Local port %1 is shared by '%2' and '%3'.")
-                         .arg(conflict.localPort)
-                         .arg(conflict.firstGroupName)
-                         .arg(conflict.secondGroupName));
-    }
-
-    return lines.join('\n');
 }
 
 } // namespace SimpleTunnelSSH::App

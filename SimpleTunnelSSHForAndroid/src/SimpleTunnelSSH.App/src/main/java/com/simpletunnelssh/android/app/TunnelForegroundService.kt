@@ -11,11 +11,16 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.simpletunnelssh.android.core.models.AppConfiguration
+import com.simpletunnelssh.android.core.models.TunnelRuntimeSnapshot
+import com.simpletunnelssh.android.core.services.TunnelRuntimeManager
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class TunnelForegroundService : Service() {
@@ -60,8 +65,10 @@ class TunnelForegroundService : Service() {
         createNotificationChannel()
 
         serviceScope.launch {
-            applicationContextRef.runtimeSnapshot.collectLatest { snapshot ->
-                val notification = buildNotification(snapshot.statusText)
+            combine(applicationContextRef.runtimeSnapshots, applicationContextRef.configuration) { snapshots, configuration ->
+                snapshots to configuration
+            }.collectLatest { (snapshots, configuration) ->
+                val notification = buildNotification(snapshots, configuration)
 
                 if (!foregroundStarted) {
                     startForeground(NotificationId, notification)
@@ -70,7 +77,8 @@ class TunnelForegroundService : Service() {
                     notificationManager().notify(NotificationId, notification)
                 }
 
-                val shouldStop = snapshot.connectionId == null && !snapshot.isConnecting && !snapshot.isActive && !snapshot.isAwaitingAuthentication && !snapshot.isFaulted
+                // Faulted sessions stay in the map, so the service keeps running until every session is disconnected.
+                val shouldStop = snapshots.values.none { it.isConnecting || it.isActive || it.isAwaitingAuthentication || it.isFaulted }
                 if (shouldStop) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     foregroundStarted = false
@@ -81,7 +89,7 @@ class TunnelForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification(applicationContextRef.runtimeSnapshot.value.statusText)
+        val notification = buildNotification(applicationContextRef.runtimeSnapshots.value, applicationContextRef.configuration.value)
         if (!foregroundStarted) {
             startForeground(NotificationId, notification)
             foregroundStarted = true
@@ -89,14 +97,13 @@ class TunnelForegroundService : Service() {
 
         when (intent?.action) {
             ActionRestore -> {
-                serviceScope.launch {
-                    applicationContextRef.restoreOnBootIfNeeded()
-                }
+                // Runs in the application scope: this service may stop itself before the restore finishes.
+                applicationContextRef.launchBootRestore()
             }
 
             ActionStop -> {
                 serviceScope.launch {
-                    applicationContextRef.deactivateConnection()
+                    applicationContextRef.deactivateAllConnections()
                 }
             }
         }
@@ -111,7 +118,19 @@ class TunnelForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun buildNotification(contentText: String): Notification {
+    private fun buildNotification(snapshots: Map<UUID, TunnelRuntimeSnapshot>, configuration: AppConfiguration): Notification {
+        val runningCount = snapshots.values.count { TunnelRuntimeManager.isRunning(it) }
+        val contentText = resources.getQuantityString(R.plurals.notification_tunnels_active, runningCount, runningCount)
+        val sessionLines = snapshots.map { (connectionId, snapshot) ->
+            val connectionName = configuration.connections.firstOrNull { it.id == connectionId }?.name ?: connectionId.toString()
+            getString(R.string.notification_session_line, connectionName, snapshot.statusText)
+        }
+        val bigText = if (sessionLines.isEmpty()) contentText else sessionLines.joinToString(separator = "\n")
+
+        return buildNotification(contentText, bigText)
+    }
+
+    private fun buildNotification(contentText: String, bigText: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -129,13 +148,13 @@ class TunnelForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_notification_tunnel)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(contentText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, getString(R.string.notification_open), openIntent)
-            .addAction(0, getString(R.string.notification_stop), stopIntent)
+            .addAction(0, getString(R.string.notification_stop_all), stopIntent)
             .build()
     }
 

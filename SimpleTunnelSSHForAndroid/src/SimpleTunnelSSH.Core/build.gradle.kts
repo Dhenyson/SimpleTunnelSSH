@@ -21,5 +21,6 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
     implementation("com.github.mwiede:jsch:0.2.22")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.83")
     testImplementation(kotlin("test"))
 }

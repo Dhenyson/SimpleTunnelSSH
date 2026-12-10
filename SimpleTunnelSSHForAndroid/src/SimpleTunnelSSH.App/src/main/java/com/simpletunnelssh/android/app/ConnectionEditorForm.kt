@@ -1,25 +1,33 @@
 package com.simpletunnelssh.android.app
 
-import android.app.Activity
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.CompoundButton
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputLayout
 import com.simpletunnelssh.android.core.models.SshConnectionProfile
 import com.simpletunnelssh.android.core.models.TunnelGroup
 import com.simpletunnelssh.android.core.models.TunnelPort
+import com.simpletunnelssh.android.core.services.ManagedKeyStore
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 object ConnectionEditorForm {
     fun show(
-        activity: Activity,
+        activity: AppCompatActivity,
         connection: SshConnectionProfile?,
+        managedKeyStore: ManagedKeyStore,
         requestIdentityFile: (onPicked: (String) -> Unit) -> Unit,
         onSaved: (SshConnectionProfile) -> Unit,
     ) {
@@ -32,8 +40,23 @@ object ConnectionEditorForm {
         val hostEditText = view.findViewById<EditText>(R.id.connectionHostEditText)
         val portEditText = view.findViewById<EditText>(R.id.connectionPortEditText)
         val userEditText = view.findViewById<EditText>(R.id.connectionUserEditText)
+        val identityLayout = view.findViewById<TextInputLayout>(R.id.connectionIdentityLayout)
         val identityEditText = view.findViewById<EditText>(R.id.connectionIdentityEditText)
         val browseButton = view.findViewById<Button>(R.id.connectionBrowseButton)
+        val scrollView = view.findViewById<ScrollView>(R.id.connectionEditorScrollView)
+        val authenticationSection = view.findViewById<View>(R.id.authenticationSection)
+        val authenticationRadioGroup = view.findViewById<RadioGroup>(R.id.authenticationRadioGroup)
+        val managedKeyPanel = view.findViewById<View>(R.id.managedKeyPanel)
+        val customKeyPanel = view.findViewById<View>(R.id.customKeyPanel)
+        val managedKeyGenerateHintTextView = view.findViewById<TextView>(R.id.managedKeyGenerateHintTextView)
+        val managedKeyGenerateButton = view.findViewById<Button>(R.id.managedKeyGenerateButton)
+        val managedKeyDetailsPanel = view.findViewById<View>(R.id.managedKeyDetailsPanel)
+        val managedKeyPublicKeyTextView = view.findViewById<TextView>(R.id.managedKeyPublicKeyTextView)
+        val managedKeyFingerprintTextView = view.findViewById<TextView>(R.id.managedKeyFingerprintTextView)
+        val managedKeyCopyPublicKeyButton = view.findViewById<Button>(R.id.managedKeyCopyPublicKeyButton)
+        val managedKeyCopySetupCommandButton = view.findViewById<Button>(R.id.managedKeyCopySetupCommandButton)
+        val managedKeyRegenerateButton = view.findViewById<Button>(R.id.managedKeyRegenerateButton)
+        val managedKeyErrorTextView = view.findViewById<TextView>(R.id.managedKeyErrorTextView)
         val addGroupButton = view.findViewById<Button>(R.id.addGroupButton)
         val groupsEmptyTextView = view.findViewById<TextView>(R.id.groupsEmptyTextView)
         val groupsContainer = view.findViewById<LinearLayout>(R.id.groupsContainer)
@@ -44,6 +67,19 @@ object ConnectionEditorForm {
         portEditText.setText(if (draft.port <= 0) "22" else draft.port.toString())
         userEditText.setText(draft.userName)
         identityEditText.setText(draft.identityFilePath)
+
+        val hadManagedKeyBefore = connection != null && managedKeyStore.hasKey(draft.id)
+        var managedKeyGenerated = false
+        var saved = false
+        var publicKey: String? = managedKeyStore.readPublicKey(draft.id)
+
+        authenticationRadioGroup.check(
+            when {
+                draft.useManagedKey -> R.id.authManagedKeyRadioButton
+                draft.identityFilePath.trim().isNotEmpty() -> R.id.authCustomKeyRadioButton
+                else -> R.id.authPasswordRadioButton
+            },
+        )
 
         fun showMessage(title: String, message: String) {
             MaterialAlertDialogBuilder(activity)
@@ -218,6 +254,82 @@ object ConnectionEditorForm {
             }
         }
 
+        fun renderAuthentication() {
+            val selectedOption = authenticationRadioGroup.checkedRadioButtonId
+            val hasManagedKey = publicKey != null && managedKeyStore.hasKey(draft.id)
+
+            managedKeyPanel.visibility = if (selectedOption == R.id.authManagedKeyRadioButton) View.VISIBLE else View.GONE
+            customKeyPanel.visibility = if (selectedOption == R.id.authCustomKeyRadioButton) View.VISIBLE else View.GONE
+            managedKeyGenerateHintTextView.visibility = if (hasManagedKey) View.GONE else View.VISIBLE
+            managedKeyGenerateButton.visibility = if (hasManagedKey) View.GONE else View.VISIBLE
+            managedKeyDetailsPanel.visibility = if (hasManagedKey) View.VISIBLE else View.GONE
+
+            if (hasManagedKey) {
+                val currentPublicKey = publicKey.orEmpty()
+                managedKeyErrorTextView.visibility = View.GONE
+                managedKeyPublicKeyTextView.text = currentPublicKey
+                val fingerprint = ManagedKeyStore.fingerprintOf(currentPublicKey)
+                managedKeyFingerprintTextView.visibility = if (fingerprint == null) View.GONE else View.VISIBLE
+                managedKeyFingerprintTextView.text = fingerprint?.let { activity.getString(R.string.managed_key_fingerprint, it) }.orEmpty()
+            }
+        }
+
+        fun generateManagedKey() {
+            val keyName = nameEditText.text?.toString().orEmpty().trim()
+                .ifEmpty { hostEditText.text?.toString().orEmpty().trim() }
+                .ifEmpty { "connection" }
+            managedKeyGenerateButton.isEnabled = false
+            managedKeyRegenerateButton.isEnabled = false
+
+            activity.lifecycleScope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) {
+                        managedKeyStore.generate(draft.id, ManagedKeyStore.buildComment(keyName))
+                    }
+                }
+
+                managedKeyGenerateButton.isEnabled = true
+                managedKeyRegenerateButton.isEnabled = true
+                result.onSuccess { generatedPublicKey ->
+                    managedKeyGenerated = true
+                    publicKey = generatedPublicKey
+                }.onFailure { error ->
+                    showMessage(
+                        activity.getString(R.string.managed_key_generate),
+                        activity.getString(R.string.managed_key_generation_failed, error.message ?: error.javaClass.simpleName),
+                    )
+                }
+                renderAuthentication()
+            }
+        }
+
+        authenticationRadioGroup.setOnCheckedChangeListener { _, _ ->
+            managedKeyErrorTextView.visibility = View.GONE
+            identityLayout.error = null
+            renderAuthentication()
+        }
+
+        managedKeyGenerateButton.setOnClickListener { generateManagedKey() }
+
+        managedKeyRegenerateButton.setOnClickListener {
+            MaterialAlertDialogBuilder(activity)
+                .setTitle(R.string.dialog_regenerate_key_title)
+                .setMessage(R.string.dialog_regenerate_key_message)
+                .setPositiveButton(android.R.string.ok) { _, _ -> generateManagedKey() }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+
+        managedKeyCopyPublicKeyButton.setOnClickListener {
+            publicKey?.let { ManagedKeyActions.copyPublicKey(activity, it) }
+        }
+
+        managedKeyCopySetupCommandButton.setOnClickListener {
+            publicKey?.let { ManagedKeyActions.copySetupCommand(activity, it) }
+        }
+
+        renderAuthentication()
+
         browseButton.setOnClickListener {
             requestIdentityFile { path ->
                 identityEditText.setText(path)
@@ -238,6 +350,14 @@ object ConnectionEditorForm {
             .setView(view)
             .setPositiveButton(R.string.dialog_save, null)
             .setNegativeButton(android.R.string.cancel, null)
+            .setOnDismissListener {
+                // A key generated for a connection that is never saved (or that had no key before) is discarded.
+                if (!saved && managedKeyGenerated && !hadManagedKeyBefore) {
+                    activity.lifecycleScope.launch(Dispatchers.IO) {
+                        managedKeyStore.delete(draft.id)
+                    }
+                }
+            }
             .show()
             .also { dialog ->
                 dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -250,6 +370,11 @@ object ConnectionEditorForm {
                     hostLayout.error = null
                     portLayout.error = null
                     userLayout.error = null
+                    identityLayout.error = null
+                    managedKeyErrorTextView.visibility = View.GONE
+
+                    val authenticationOption = authenticationRadioGroup.checkedRadioButtonId
+                    val identityFilePath = identityEditText.text?.toString().orEmpty().trim()
 
                     var valid = true
                     if (name.isEmpty()) {
@@ -268,6 +393,15 @@ object ConnectionEditorForm {
                         portLayout.error = activity.getString(R.string.validation_port)
                         valid = false
                     }
+                    if (authenticationOption == R.id.authCustomKeyRadioButton && identityFilePath.isEmpty()) {
+                        identityLayout.error = activity.getString(R.string.validation_required)
+                        valid = false
+                    }
+                    if (authenticationOption == R.id.authManagedKeyRadioButton && !managedKeyStore.hasKey(draft.id)) {
+                        managedKeyErrorTextView.visibility = View.VISIBLE
+                        scrollView.post { scrollView.smoothScrollTo(0, authenticationSection.top + managedKeyPanel.top) }
+                        valid = false
+                    }
 
                     if (!valid) {
                         return@setOnClickListener
@@ -279,8 +413,11 @@ object ConnectionEditorForm {
                     draft.host = host
                     draft.port = validatedPort
                     draft.userName = user
-                    draft.identityFilePath = identityEditText.text?.toString().orEmpty().trim()
+                    draft.useManagedKey = authenticationOption == R.id.authManagedKeyRadioButton
+                    // The custom identity path is kept while the managed key is used, so switching back works.
+                    draft.identityFilePath = if (authenticationOption == R.id.authPasswordRadioButton) "" else identityFilePath
                     draft.groups = draft.groups.map { normalizeGroup(it) }.toMutableList()
+                    saved = true
                     onSaved(draft.deepClone())
                     dialog.dismiss()
                 }

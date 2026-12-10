@@ -4,3 +4,4 @@ build/
 **/build/
 captures/
 *.iml
+.kotlin/

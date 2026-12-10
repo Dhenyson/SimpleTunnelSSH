@@ -12,6 +12,7 @@ int main(int argc, char* argv[])
     {
         SimpleTunnelSSH::Core::Tests::runPortConflictDetectorTests();
         SimpleTunnelSSH::Core::Tests::runSshCommandBuilderTests();
+        SimpleTunnelSSH::Core::Tests::runMultiConnectionTests();
     }
     catch (const std::exception& exception)
     {
