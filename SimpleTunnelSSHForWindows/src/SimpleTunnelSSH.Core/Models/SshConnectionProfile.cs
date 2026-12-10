@@ -16,6 +16,8 @@ public sealed class SshConnectionProfile
 
     public string IdentityFilePath { get; set; } = string.Empty;
 
+    public bool UseManagedKey { get; set; }
+
     public List<TunnelGroup> Groups { get; set; } = [];
 
     public SshConnectionProfile DeepClone()
@@ -28,6 +30,7 @@ public sealed class SshConnectionProfile
             Port = Port,
             UserName = UserName,
             IdentityFilePath = IdentityFilePath,
+            UseManagedKey = UseManagedKey,
             Groups = (Groups ?? []).Select(static group => group.DeepClone()).ToList()
         };
     }

@@ -18,6 +18,7 @@ namespace
 
 constexpr auto AskPassModeEnvironmentVariable = "SIMPLE_TUNNEL_ASKPASS_MODE";
 constexpr auto AskPassLockEnvironmentVariable = "SIMPLE_TUNNEL_ASKPASS_LOCK_FILE";
+constexpr auto AskPassConnectionNameEnvironmentVariable = "SIMPLE_TUNNEL_ASKPASS_CONNECTION_NAME";
 
 } // namespace
 
@@ -48,7 +49,7 @@ int AskPassPromptHost::run(const QStringList& args)
     }
 
     const auto prompt = args.isEmpty() ? QStringLiteral("SSH authentication is required.") : args.join(' ');
-    const auto secret = AskPassPromptForm::showPrompt(prompt);
+    const auto secret = AskPassPromptForm::showPrompt(prompt, qEnvironmentVariable(AskPassConnectionNameEnvironmentVariable));
 
     if (promptLock)
     {

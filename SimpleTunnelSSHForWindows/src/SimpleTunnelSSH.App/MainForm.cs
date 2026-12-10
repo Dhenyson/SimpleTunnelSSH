@@ -3,6 +3,7 @@ using System.Drawing.Drawing2D;
 using System.Linq;
 using SimpleTunnelSSH.Core.Infrastructure;
 using SimpleTunnelSSH.Core.Models;
+using SimpleTunnelSSH.Core.Services;
 
 namespace SimpleTunnelSSH.App;
 
@@ -26,10 +27,15 @@ public sealed class MainForm : Form
     private readonly Button _deletePortButton;
     private readonly ToolStripStatusLabel _statusLabel;
     private readonly ToolStripStatusLabel _pathLabel;
+    private readonly ToolStripMenuItem _disconnectAllMenuItem;
+    private readonly ToolStripMenuItem _copyPublicKeyMenuItem;
+    private readonly ToolStripMenuItem _copySetupCommandMenuItem;
     private readonly System.Windows.Forms.Timer _connectionIndicatorTimer;
+    private readonly System.Windows.Forms.Timer _transientStatusTimer;
 
     private AppConfiguration _configuration = new();
-    private TunnelRuntimeSnapshot _runtimeSnapshot = TunnelRuntimeSnapshot.Idle;
+    private IReadOnlyDictionary<Guid, TunnelRuntimeSnapshot> _runtimeSnapshots = new Dictionary<Guid, TunnelRuntimeSnapshot>();
+    private string? _transientStatusText;
     private int _connectionIndicatorFrame;
     private bool _suppressColumnWidthPersistence;
 
@@ -47,6 +53,12 @@ public sealed class MainForm : Form
         var fileMenuItem = new ToolStripMenuItem("File");
         fileMenuItem.DropDownItems.Add(new ToolStripMenuItem("Import", null, async (_, _) => await _applicationContext.ImportConfigurationAsync(this)));
         fileMenuItem.DropDownItems.Add(new ToolStripMenuItem("Export", null, async (_, _) => await _applicationContext.ExportConfigurationAsync(this)));
+        fileMenuItem.DropDownItems.Add(new ToolStripSeparator());
+        _disconnectAllMenuItem = new ToolStripMenuItem("Disconnect all", null, async (_, _) => await _applicationContext.DisconnectAllAsync())
+        {
+            Enabled = false
+        };
+        fileMenuItem.DropDownItems.Add(_disconnectAllMenuItem);
         fileMenuItem.DropDownItems.Add(new ToolStripSeparator());
         fileMenuItem.DropDownItems.Add(new ToolStripMenuItem("Exit", null, async (_, _) => await _applicationContext.ExitApplicationAsync()));
         menuStrip.Items.Add(fileMenuItem);
@@ -80,6 +92,46 @@ public sealed class MainForm : Form
                 await _applicationContext.EditConnectionAsync(connectionId, this);
             }
         };
+        _connectionsListBox.MouseDown += (_, eventArgs) =>
+        {
+            if (eventArgs.Button != MouseButtons.Right)
+            {
+                return;
+            }
+
+            var index = _connectionsListBox.IndexFromPoint(eventArgs.Location);
+
+            if (index >= 0 && index != _connectionsListBox.SelectedIndex)
+            {
+                _connectionsListBox.SelectedIndex = index;
+            }
+        };
+
+        _copyPublicKeyMenuItem = new ToolStripMenuItem("Copy public key", null, (_, _) =>
+        {
+            if (GetSelectedConnectionId() is Guid connectionId)
+            {
+                CopyToClipboard(_applicationContext.GetManagedPublicKey(connectionId), "Public key copied to clipboard");
+            }
+        });
+        _copySetupCommandMenuItem = new ToolStripMenuItem("Copy server setup command", null, (_, _) =>
+        {
+            if (GetSelectedConnectionId() is Guid connectionId)
+            {
+                CopyToClipboard(_applicationContext.GetManagedServerSetupCommand(connectionId), "Setup command copied to clipboard");
+            }
+        });
+        var connectionsContextMenu = new ContextMenuStrip();
+        connectionsContextMenu.Items.Add(_copyPublicKeyMenuItem);
+        connectionsContextMenu.Items.Add(_copySetupCommandMenuItem);
+        connectionsContextMenu.Opening += (_, _) =>
+        {
+            var canCopy = GetSelectedConnectionId() is Guid connectionId && _applicationContext.HasManagedKeyToCopy(connectionId);
+            _copyPublicKeyMenuItem.Enabled = canCopy;
+            _copySetupCommandMenuItem.Enabled = canCopy;
+        };
+        AppTheme.ApplyToolStripTheme(connectionsContextMenu);
+        _connectionsListBox.ContextMenuStrip = connectionsContextMenu;
 
         _groupsListView = new ListView
         {
@@ -254,7 +306,23 @@ public sealed class MainForm : Form
             _connectionsListBox.Invalidate();
         };
 
-        Disposed += (_, _) => _connectionIndicatorTimer.Dispose();
+        _transientStatusTimer = new System.Windows.Forms.Timer
+        {
+            Interval = 3000
+        };
+        _transientStatusTimer.Tick += (_, _) =>
+        {
+            _transientStatusTimer.Stop();
+            _transientStatusText = null;
+            UpdateStatus();
+        };
+
+        Disposed += (_, _) =>
+        {
+            _connectionIndicatorTimer.Dispose();
+            _transientStatusTimer.Dispose();
+            connectionsContextMenu.Dispose();
+        };
 
         AppTheme.Apply(this);
 
@@ -272,10 +340,10 @@ public sealed class MainForm : Form
         Size = new Size(width, height);
     }
 
-    public void Render(AppConfiguration configuration, TunnelRuntimeSnapshot runtimeSnapshot)
+    public void Render(AppConfiguration configuration, IReadOnlyDictionary<Guid, TunnelRuntimeSnapshot> runtimeSnapshots)
     {
         _configuration = configuration;
-        _runtimeSnapshot = runtimeSnapshot;
+        _runtimeSnapshots = runtimeSnapshots;
 
         PopulateConnections();
         PopulateGroupsAndPorts();
@@ -294,13 +362,13 @@ public sealed class MainForm : Form
 
         foreach (var connection in _configuration.Connections.OrderBy(static connection => connection.Name, StringComparer.OrdinalIgnoreCase))
         {
+            var snapshot = GetSnapshot(connection.Id);
             _connectionsListBox.Items.Add(new ConnectionListItem(
                 connection.Id,
                 $"{connection.Name} ({connection.GetEndpointLabel()})",
-                _runtimeSnapshot.IsActive && _runtimeSnapshot.ConnectionId == connection.Id,
+                snapshot.IsActive,
                 _applicationContext.IsConnectionTransitioning(connection.Id),
-                (_runtimeSnapshot.IsAwaitingAuthentication && _runtimeSnapshot.ConnectionId == connection.Id)
-                    || (_runtimeSnapshot.IsFaulted && _runtimeSnapshot.FaultedConnectionId == connection.Id)));
+                snapshot.IsAwaitingAuthentication || snapshot.IsFaulted));
         }
 
         if (_connectionsListBox.Items.Count > 0)
@@ -420,27 +488,64 @@ public sealed class MainForm : Form
         _editPortButton.Enabled = hasPort;
         _deletePortButton.Enabled = hasPort;
 
-        _connectButton.Text = _runtimeSnapshot.IsActive || _runtimeSnapshot.IsConnecting ? "Disconnect" : "Connect";
+        _connectButton.Text = GetSelectedConnectionId() is Guid selectedConnectionId && _runtimeSnapshots.ContainsKey(selectedConnectionId)
+            ? "Disconnect"
+            : "Connect";
+        _disconnectAllMenuItem.Enabled = _runtimeSnapshots.Count > 0;
         _toggleGroupButton.Text = GetSelectedGroup()?.IsEnabled == true ? "Deactivate" : "Activate";
         _togglePortButton.Text = GetSelectedPort()?.IsEnabled == true ? "Deactivate" : "Activate";
     }
 
     private void UpdateStatus()
     {
-        var runtimeText = _runtimeSnapshot.StatusText;
-        var statusConnectionId = _runtimeSnapshot.ConnectionId ?? _runtimeSnapshot.FaultedConnectionId;
-
-        if (statusConnectionId is Guid connectionId)
+        if (_transientStatusText is not null)
         {
-            var connection = _configuration.Connections.FirstOrDefault(currentConnection => currentConnection.Id == connectionId);
+            _statusLabel.Text = _transientStatusText;
+            return;
+        }
 
-            if (connection is not null)
-            {
-                runtimeText = $"{runtimeText} | {connection.Name}";
-            }
+        var runtimeText = GetSelectedConnectionId() is Guid connectionId
+            ? GetSnapshot(connectionId).StatusText
+            : TunnelRuntimeSnapshot.Idle.StatusText;
+        var runningCount = _runtimeSnapshots.Values.Count(TunnelRuntimeManager.IsRunning);
+
+        if (runningCount > 0)
+        {
+            runtimeText = $"{runtimeText}  \u00b7  {runningCount} of {_configuration.Connections.Count} connections active";
         }
 
         _statusLabel.Text = runtimeText;
+    }
+
+    private void ShowTransientStatus(string text)
+    {
+        _transientStatusText = text;
+        _transientStatusTimer.Stop();
+        _transientStatusTimer.Start();
+        UpdateStatus();
+    }
+
+    private void CopyToClipboard(string? text, string statusText)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+            ShowTransientStatus(statusText);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(this, $"Unable to copy to the clipboard: {exception.Message}", "Copy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private TunnelRuntimeSnapshot GetSnapshot(Guid connectionId)
+    {
+        return _runtimeSnapshots.TryGetValue(connectionId, out var snapshot) ? snapshot : TunnelRuntimeSnapshot.Idle;
     }
 
     private SshConnectionProfile? GetSelectedConnection()
@@ -689,9 +794,9 @@ public sealed class MainForm : Form
 
     private async Task HandleConnectButtonClickAsync()
     {
-        if (_runtimeSnapshot.IsActive || _runtimeSnapshot.IsConnecting)
+        if (GetSelectedConnectionId() is Guid selectedConnectionId && _applicationContext.HasRuntimeSession(selectedConnectionId))
         {
-            await _applicationContext.DeactivateConnectionAsync();
+            await _applicationContext.DeactivateConnectionAsync(selectedConnectionId);
             return;
         }
 

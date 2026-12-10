@@ -84,6 +84,10 @@ QStringList SshCommandBuilder::buildArguments(
         << QStringLiteral("-o") << QStringLiteral("TCPKeepAlive=yes")
         << QStringLiteral("-o") << QStringLiteral("ConnectTimeout=10")
         << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=accept-new")
+        // Never share or background the connection through a user's
+        // ControlMaster/ControlPersist setup: each tunnel must own its process.
+        << QStringLiteral("-o") << QStringLiteral("ControlMaster=no")
+        << QStringLiteral("-o") << QStringLiteral("ControlPath=none")
         << QStringLiteral("-o") << QStringLiteral("LogLevel=DEBUG1");
 
     if (!connection.identityFilePath.trimmed().isEmpty())
@@ -91,6 +95,13 @@ QStringList SshCommandBuilder::buildArguments(
         arguments
             << QStringLiteral("-i")
             << connection.identityFilePath.trimmed();
+
+        if (connection.useManagedKey)
+        {
+            // Only offer the app-generated key, so agent keys cannot exhaust
+            // the server's authentication attempts first.
+            arguments << QStringLiteral("-o") << QStringLiteral("IdentitiesOnly=yes");
+        }
     }
 
     arguments << QStringLiteral("%1@%2").arg(connection.userName.trimmed(), connection.host.trimmed());

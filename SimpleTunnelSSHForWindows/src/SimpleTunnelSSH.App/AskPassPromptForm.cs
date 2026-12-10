@@ -4,9 +4,12 @@ public sealed class AskPassPromptForm : Form
 {
     private readonly TextBox _secretTextBox;
 
-    private AskPassPromptForm(string prompt)
+    private AskPassPromptForm(string prompt, string? connectionName)
     {
-        Text = "SSH Authentication";
+        var hasConnectionName = !string.IsNullOrWhiteSpace(connectionName);
+        Text = hasConnectionName
+            ? $"SSH Authentication \u2013 {connectionName!.Trim()}"
+            : "SSH Authentication";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -17,13 +20,17 @@ public sealed class AskPassPromptForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
+        var promptText = string.IsNullOrWhiteSpace(prompt)
+            ? "SSH authentication is required."
+            : prompt.Trim();
         var promptLabel = new Label
         {
             AutoSize = true,
             MaximumSize = new Size(440, 0),
-            Text = string.IsNullOrWhiteSpace(prompt)
-                ? "SSH authentication is required."
-                : prompt.Trim()
+            UseMnemonic = false,
+            Text = hasConnectionName
+                ? $"Connection '{connectionName!.Trim()}'{Environment.NewLine}{promptText}"
+                : promptText
         };
 
         _secretTextBox = new TextBox
@@ -83,9 +90,9 @@ public sealed class AskPassPromptForm : Form
         AppTheme.Apply(this);
     }
 
-    public static string? ShowPrompt(string prompt)
+    public static string? ShowPrompt(string prompt, string? connectionName = null)
     {
-        using var form = new AskPassPromptForm(prompt);
+        using var form = new AskPassPromptForm(prompt, connectionName);
         return form.ShowDialog() == DialogResult.OK
             ? form._secretTextBox.Text
             : null;

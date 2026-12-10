@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPushButton>
@@ -81,7 +82,6 @@ MainForm::MainForm(TunnelApplicationContext* applicationContext, QWidget* parent
     , _statusLabel(new QLabel(QStringLiteral("Idle"), this))
     , _pathLabel(new QLabel(SimpleTunnelSSH::Core::Infrastructure::AppPaths::getConfigurationFilePath(), this))
     , _connectionIndicatorTimer(new QTimer(this))
-    , _runtimeSnapshot(SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot::idle())
 {
     setWindowTitle(QStringLiteral("Simple Tunnel SSH"));
     setWindowIcon(AppIconFactory::applicationIcon());
@@ -91,7 +91,18 @@ MainForm::MainForm(TunnelApplicationContext* applicationContext, QWidget* parent
     fileMenu->addAction(QStringLiteral("Import"), this, [this]() { _applicationContext->importConfiguration(this); });
     fileMenu->addAction(QStringLiteral("Export"), this, [this]() { _applicationContext->exportConfiguration(this); });
     fileMenu->addSeparator();
+    _disconnectAllAction = fileMenu->addAction(QStringLiteral("Disconnect all"), this, [this]() { _applicationContext->deactivateAllConnections(); });
+    fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Exit"), this, [this]() { _applicationContext->exitApplication(); });
+
+    auto* connectionMenu = menuBar()->addMenu(QStringLiteral("Connection"));
+    _copyPublicKeyAction = connectionMenu->addAction(QStringLiteral("Copy public key"), this, [this]() {
+        _applicationContext->copyPublicKey(getSelectedConnectionId(), this);
+    });
+    _copySetupCommandAction = connectionMenu->addAction(QStringLiteral("Copy server setup command"), this, [this]() {
+        _applicationContext->copyServerSetupCommand(getSelectedConnectionId(), this);
+    });
+    connect(connectionMenu, &QMenu::aboutToShow, this, [this]() { updateKeyActions(); });
 
     auto* logsMenu = menuBar()->addMenu(QStringLiteral("Logs"));
     logsMenu->addAction(QStringLiteral("View Logs"), this, [this]() { _applicationContext->showLogViewer(); });
@@ -101,6 +112,8 @@ MainForm::MainForm(TunnelApplicationContext* applicationContext, QWidget* parent
 
     _connectionsList->setSelectionMode(QAbstractItemView::SingleSelection);
     _connectionsList->setIconSize(QSize(16, 16));
+    _connectionsList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(_connectionsList, &QListWidget::customContextMenuRequested, this, &MainForm::showConnectionContextMenu);
 
     connect(_connectionsList, &QListWidget::itemSelectionChanged, this, [this]() {
         _applicationContext->setLastSelectedConnection(getSelectedConnectionId());
@@ -319,10 +332,10 @@ void MainForm::applyDefaultWindowSize(const SimpleTunnelSSH::Core::Models::AppSe
 
 void MainForm::render(
     const SimpleTunnelSSH::Core::Models::AppConfiguration& configuration,
-    const SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot& runtimeSnapshot)
+    const QHash<QUuid, SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot>& runtimeSnapshots)
 {
     _configuration = configuration.deepClone();
-    _runtimeSnapshot = runtimeSnapshot;
+    _runtimeSnapshots = runtimeSnapshots;
 
     populateConnections();
     populateGroupsAndPorts();
@@ -352,11 +365,11 @@ void MainForm::populateConnections()
 
     for (const auto& connection : connections)
     {
-        const auto isActive = _runtimeSnapshot.isActive && _runtimeSnapshot.connectionId == connection.id;
+        const auto snapshot = snapshotFor(connection.id);
+        const auto isActive = snapshot.isActive;
         const auto isLoading = _applicationContext->isConnectionTransitioning(connection.id)
-            || (_runtimeSnapshot.isConnecting && !_runtimeSnapshot.isAwaitingAuthentication && _runtimeSnapshot.connectionId == connection.id);
-        const auto isAttention = (_runtimeSnapshot.isAwaitingAuthentication && _runtimeSnapshot.connectionId == connection.id)
-            || (_runtimeSnapshot.isFaulted && _runtimeSnapshot.faultedConnectionId == connection.id);
+            || (snapshot.isConnecting && !snapshot.isAwaitingAuthentication);
+        const auto isAttention = snapshot.isAwaitingAuthentication || snapshot.isFaulted;
 
         ConnectionIndicatorState state = ConnectionIndicatorState::Inactive;
 
@@ -525,8 +538,16 @@ void MainForm::updateButtons()
     const auto* selectedPort = getSelectedPort();
     const auto connectionBusy = !connectionId.isNull() && _applicationContext->isConnectionTransitioning(connectionId);
 
-    _connectButton->setText((_runtimeSnapshot.isActive || _runtimeSnapshot.isConnecting) ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
-    _connectButton->setEnabled((_runtimeSnapshot.isActive || _runtimeSnapshot.isConnecting || !_configuration.connections.isEmpty()) && !connectionBusy);
+    const auto selectedRunning = !connectionId.isNull() && isConnectionRunning(connectionId);
+    _connectButton->setText(selectedRunning ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
+    _connectButton->setEnabled(!_configuration.connections.isEmpty() && !connectionBusy);
+
+    if (_disconnectAllAction != nullptr)
+    {
+        _disconnectAllAction->setEnabled(!_runtimeSnapshots.isEmpty());
+    }
+
+    updateKeyActions();
 
     _editConnectionButton->setEnabled(!connectionId.isNull());
     _deleteConnectionButton->setEnabled(!connectionId.isNull());
@@ -544,7 +565,16 @@ void MainForm::updateButtons()
 
 void MainForm::updateStatus()
 {
-    _statusLabel->setText(_runtimeSnapshot.statusText);
+    const auto selectedConnectionId = getSelectedConnectionId();
+    auto statusText = selectedConnectionId.isNull() ? QStringLiteral("Idle") : snapshotFor(selectedConnectionId).statusText;
+    const auto runningCount = runningConnectionCount();
+
+    if (runningCount > 0)
+    {
+        statusText += QStringLiteral("  \u00b7  %1 of %2 connections active").arg(runningCount).arg(_configuration.connections.size());
+    }
+
+    _statusLabel->setText(statusText);
     _pathLabel->setText(SimpleTunnelSSH::Core::Infrastructure::AppPaths::getConfigurationFilePath());
 }
 
@@ -713,11 +743,99 @@ void MainForm::showSelectionMessage(const QString& message)
     QMessageBox::information(this, QStringLiteral("Simple Tunnel SSH"), message);
 }
 
+void MainForm::showStatusMessage(const QString& message)
+{
+    statusBar()->showMessage(message, 3000);
+}
+
+SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot MainForm::snapshotFor(const QUuid& connectionId) const
+{
+    return _runtimeSnapshots.value(connectionId, SimpleTunnelSSH::Core::Models::TunnelRuntimeSnapshot::idle());
+}
+
+bool MainForm::isConnectionRunning(const QUuid& connectionId) const
+{
+    const auto snapshot = snapshotFor(connectionId);
+    return snapshot.isActive || snapshot.isConnecting;
+}
+
+int MainForm::runningConnectionCount() const
+{
+    int count = 0;
+
+    for (const auto& snapshot : _runtimeSnapshots)
+    {
+        if (snapshot.isActive || snapshot.isConnecting)
+        {
+            ++count;
+        }
+    }
+
+    return count;
+}
+
+void MainForm::updateKeyActions()
+{
+    const auto hasKey = _applicationContext->hasManagedKey(getSelectedConnectionId());
+
+    if (_copyPublicKeyAction != nullptr)
+    {
+        _copyPublicKeyAction->setEnabled(hasKey);
+    }
+
+    if (_copySetupCommandAction != nullptr)
+    {
+        _copySetupCommandAction->setEnabled(hasKey);
+    }
+}
+
+void MainForm::showConnectionContextMenu(const QPoint& position)
+{
+    auto* item = _connectionsList->itemAt(position);
+
+    if (item == nullptr)
+    {
+        return;
+    }
+
+    _connectionsList->setCurrentItem(item);
+    const auto connectionId = getSelectedConnectionId();
+
+    if (connectionId.isNull())
+    {
+        return;
+    }
+
+    QMenu menu(this);
+    AppTheme::applyMenu(&menu);
+
+    auto* connectAction = menu.addAction(isConnectionRunning(connectionId) ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
+    connectAction->setEnabled(!_applicationContext->isConnectionTransitioning(connectionId));
+    connect(connectAction, &QAction::triggered, this, [this]() { handleConnectButtonClick(); });
+    menu.addAction(QStringLiteral("Edit"), this, [this, connectionId]() { _applicationContext->editConnection(connectionId, this); });
+    menu.addSeparator();
+
+    const auto hasKey = _applicationContext->hasManagedKey(connectionId);
+    auto* copyKeyAction = menu.addAction(QStringLiteral("Copy public key"), this, [this, connectionId]() {
+        _applicationContext->copyPublicKey(connectionId, this);
+    });
+    copyKeyAction->setEnabled(hasKey);
+    auto* copyCommandAction = menu.addAction(QStringLiteral("Copy server setup command"), this, [this, connectionId]() {
+        _applicationContext->copyServerSetupCommand(connectionId, this);
+    });
+    copyCommandAction->setEnabled(hasKey);
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Delete"), this, [this, connectionId]() { _applicationContext->deleteConnection(connectionId, this); });
+    menu.exec(_connectionsList->viewport()->mapToGlobal(position));
+}
+
 void MainForm::handleConnectButtonClick()
 {
-    if (_runtimeSnapshot.isActive || _runtimeSnapshot.isConnecting)
+    const auto selectedConnectionId = getSelectedConnectionId();
+
+    if (!selectedConnectionId.isNull() && isConnectionRunning(selectedConnectionId))
     {
-        _applicationContext->deactivateConnection();
+        _applicationContext->deactivateConnection(selectedConnectionId);
         return;
     }
 

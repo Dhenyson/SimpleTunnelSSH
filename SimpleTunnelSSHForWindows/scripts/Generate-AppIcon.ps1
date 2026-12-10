@@ -1,7 +1,16 @@
+param([switch]$Force)
+
 $ErrorActionPreference = 'Stop'
 
 $assetsDirectory = Join-Path $PSScriptRoot '..\src\SimpleTunnelSSH.App\Assets'
 New-Item -ItemType Directory -Path $assetsDirectory -Force | Out-Null
+
+# The icon is committed to the repo; only regenerate on request (or when missing),
+# since compiling System.Drawing code via Add-Type breaks on newer PowerShell/.NET runners.
+if ((Test-Path (Join-Path $assetsDirectory 'App.ico')) -and -not $Force) {
+    Write-Host 'App.ico already exists; skipping icon generation (use -Force to regenerate).'
+    return
+}
 
 if (-not ('SimpleTunnelSshIconWriter' -as [type])) {
     $referencedAssemblies = @(
@@ -9,7 +18,10 @@ if (-not ('SimpleTunnelSshIconWriter' -as [type])) {
         [System.Drawing.RectangleF].Assembly.Location,
         [System.Drawing.Drawing2D.GraphicsPath].Assembly.Location,
         [System.Drawing.Imaging.ImageFormat].Assembly.Location
-    ) | Select-Object -Unique
+    )
+    $gdiPlusAssembly = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'System.Private.Windows.GdiPlus' } | Select-Object -First 1
+    if ($gdiPlusAssembly) { $referencedAssemblies += $gdiPlusAssembly.Location }
+    $referencedAssemblies = $referencedAssemblies | Select-Object -Unique
 
 Add-Type -ReferencedAssemblies $referencedAssemblies -TypeDefinition @"
 using System;

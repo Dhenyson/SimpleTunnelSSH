@@ -12,12 +12,14 @@
 namespace SimpleTunnelSSH::App
 {
 
-AskPassPromptForm::AskPassPromptForm(const QString& prompt, QWidget* parent)
+AskPassPromptForm::AskPassPromptForm(const QString& prompt, const QString& connectionName, QWidget* parent)
     : QDialog(parent)
     , _promptLabel(new QLabel(this))
     , _secretEdit(new QLineEdit(this))
 {
-    setWindowTitle(QStringLiteral("SSH Authentication"));
+    setWindowTitle(connectionName.trimmed().isEmpty()
+        ? QStringLiteral("SSH Authentication")
+        : QStringLiteral("SSH Authentication – %1").arg(connectionName.trimmed()));
     setWindowIcon(AppIconFactory::applicationIcon());
     setModal(true);
     setMinimumWidth(520);
@@ -53,9 +55,9 @@ QString AskPassPromptForm::secret() const
     return _secretEdit->text();
 }
 
-std::optional<QString> AskPassPromptForm::showPrompt(const QString& prompt)
+std::optional<QString> AskPassPromptForm::showPrompt(const QString& prompt, const QString& connectionName)
 {
-    AskPassPromptForm form(prompt);
+    AskPassPromptForm form(prompt, connectionName);
 
     if (form.exec() != QDialog::Accepted)
     {

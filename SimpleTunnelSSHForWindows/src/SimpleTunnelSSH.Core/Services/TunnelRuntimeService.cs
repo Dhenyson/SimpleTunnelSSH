@@ -19,6 +19,7 @@ public sealed class TunnelRuntimeService : IDisposable
     private Process? _process;
     private SshConnectionProfile? _activeConnection;
     private List<TunnelGroup> _activeGroups = [];
+    private string? _managedIdentityFilePath;
     private readonly List<string> _recentMessages = [];
     private readonly List<RuntimeLogEntry> _logEntries = [];
     private Mutex? _askPassMutex;
@@ -57,6 +58,8 @@ public sealed class TunnelRuntimeService : IDisposable
     public event EventHandler<TunnelRuntimeSnapshot>? StateChanged;
 
     public event EventHandler? LogsChanged;
+
+    public event EventHandler<RuntimeLogEntry>? LogAdded;
 
     public TunnelRuntimeSnapshot Snapshot
     {
@@ -120,6 +123,7 @@ public sealed class TunnelRuntimeService : IDisposable
     public Task ActivateAsync(
         SshConnectionProfile connection,
         IEnumerable<TunnelGroup> groups,
+        string? managedIdentityFilePath = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -147,6 +151,7 @@ public sealed class TunnelRuntimeService : IDisposable
             _stopRequested = false;
             _activeConnection = connectionCopy;
             _activeGroups = groupsCopy;
+            _managedIdentityFilePath = managedIdentityFilePath;
             _connectedAtUtc = null;
             _isConnectionConfirmed = false;
             _reconnectAttempt = 0;
@@ -188,6 +193,7 @@ public sealed class TunnelRuntimeService : IDisposable
             _reconnectTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             _activeConnection = null;
             _activeGroups = [];
+            _managedIdentityFilePath = null;
             _connectedAtUtc = null;
             _isConnectionConfirmed = false;
             _reconnectAttempt = 0;
@@ -242,6 +248,7 @@ public sealed class TunnelRuntimeService : IDisposable
     {
         SshConnectionProfile? connection;
         List<TunnelGroup>? groups;
+        string? managedIdentityFilePath;
 
         lock (_syncRoot)
         {
@@ -252,14 +259,15 @@ public sealed class TunnelRuntimeService : IDisposable
 
             connection = _activeConnection.DeepClone();
             groups = _activeGroups.Select(static group => group.DeepClone()).ToList();
+            managedIdentityFilePath = _managedIdentityFilePath;
             _reconnectAtUtc = null;
             _isConnectionConfirmed = false;
             _authenticationPromptShownForCurrentProcess = false;
             _lastAuthenticationPromptClosedAtUtc = null;
         }
 
-        var startInfo = SshCommandBuilder.BuildStartInfo(_sshExecutablePath, connection, groups);
-        ConfigureAskPass(startInfo);
+        var startInfo = SshCommandBuilder.BuildStartInfo(_sshExecutablePath, connection, groups, managedIdentityFilePath);
+        ConfigureAskPass(startInfo, connection.Name);
 
         var process = new Process
         {
@@ -586,7 +594,7 @@ public sealed class TunnelRuntimeService : IDisposable
         }
     }
 
-    private void ConfigureAskPass(ProcessStartInfo startInfo)
+    private void ConfigureAskPass(ProcessStartInfo startInfo, string connectionName)
     {
         var currentProcessPath = Environment.ProcessPath;
 
@@ -612,6 +620,7 @@ public sealed class TunnelRuntimeService : IDisposable
         startInfo.Environment["DISPLAY"] = "SimpleTunnelSSH";
         startInfo.Environment["SIMPLE_TUNNEL_ASKPASS_MODE"] = "1";
         startInfo.Environment["SIMPLE_TUNNEL_ASKPASS_MUTEX"] = askPassMutexName;
+        startInfo.Environment["SIMPLE_TUNNEL_ASKPASS_CONNECTION_NAME"] = connectionName;
     }
 
     private void PollAuthenticationPromptState()
@@ -684,14 +693,16 @@ public sealed class TunnelRuntimeService : IDisposable
             return;
         }
 
+        var entry = new RuntimeLogEntry
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            Level = level,
+            Message = message.Trim()
+        };
+
         lock (_syncRoot)
         {
-            _logEntries.Add(new RuntimeLogEntry
-            {
-                TimestampUtc = DateTimeOffset.UtcNow,
-                Level = level,
-                Message = message.Trim()
-            });
+            _logEntries.Add(entry);
 
             if (_logEntries.Count > MaxRuntimeLogEntries)
             {
@@ -699,6 +710,7 @@ public sealed class TunnelRuntimeService : IDisposable
             }
         }
 
+        LogAdded?.Invoke(this, entry);
         RaiseLogsChanged();
     }
 

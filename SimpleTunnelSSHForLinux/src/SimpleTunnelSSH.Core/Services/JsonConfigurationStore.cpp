@@ -91,6 +91,7 @@ QJsonObject toJson(const SshConnectionProfile& connection)
         { QStringLiteral("port"), connection.port },
         { QStringLiteral("userName"), connection.userName },
         { QStringLiteral("identityFilePath"), connection.identityFilePath },
+        { QStringLiteral("useManagedKey"), connection.useManagedKey },
         { QStringLiteral("groups"), groups }
     };
 }
@@ -170,6 +171,7 @@ SshConnectionProfile connectionFromJson(const QJsonObject& object)
     connection.port = object.value(QStringLiteral("port")).toInt(22);
     connection.userName = object.value(QStringLiteral("userName")).toString();
     connection.identityFilePath = object.value(QStringLiteral("identityFilePath")).toString();
+    connection.useManagedKey = object.value(QStringLiteral("useManagedKey")).toBool(false);
 
     for (const auto& groupValue : object.value(QStringLiteral("groups")).toArray())
     {

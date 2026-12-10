@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="app_background">#181B1F</color>
+    <color name="app_surface">#1F242A</color>
+    <color name="app_surface_alt">#282E36</color>
+    <color name="app_foreground">#ECEFF4</color>
+    <color name="app_muted_foreground">#A2ABB6</color>
+    <color name="app_selection">#304A78</color>
+    <color name="app_border">#484F59</color>
+    <color name="connection_connected">#42BF6E</color>
+    <color name="connection_connecting">#E3A239</color>
+    <color name="connection_disconnected">#7C848F</color>
+    <color name="connection_attention">#D64C4C</color>
+    <color name="ic_launcher_background">#181B1F</color>
+</resources>
